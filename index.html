@@ -8,6 +8,10 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="مِينا OS" />
   <title>مِينا OS | Mina OS - النظام السحابي لإدارة عيادات الأسنان</title>
+  <meta name="description" content="النظام السحابي المتكامل لإدارة عيادات الأسنان" />
+  <meta property="og:title" content="مِينا OS | Mina OS" />
+  <meta property="og:description" content="النظام السحابي المتكامل لإدارة عيادات الأسنان" />
+  <meta property="og:type" content="website" />
 
   <!-- Crisp Minimalist Tooth + Checkmark SVG Favicon -->
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Crect width='120' height='120' rx='28' fill='%230D9488'/%3E%3Cpath d='M34 50C34 38 43 30 53 32C57 25 66 25 71 32C81 31 88 39 88 49C88 59 82 67 78 79C76 86 73 93 68 93C64 93 63 84 61 80C59 84 58 93 54 93C49 93 46 86 44 79C40 67 34 60 34 50Z' fill='white'/%3E%3Cpath d='M49 54L57 62L73 45' stroke='%230D9488' stroke-width='6.5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E" />
@@ -61,7 +65,7 @@
     .fade-in { animation: fadeIn 0.2s ease-out; }
     @keyframes fadeIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 
-    /* Print Styles for 80mm Thermal Receipts, Daily Closing Report & E-Prescription */
+    /* Print Styles for 80mm Thermal Receipts, Daily Closing Report & Thermal Rx */
     #print-area { display: none; }
     @media print {
       body * { visibility: hidden; }
@@ -74,11 +78,11 @@
         width: 100%;
         background: #fff;
         color: #000;
-        padding: 4mm;
+        padding: 3mm;
       }
-      .print-thermal { max-width: 80mm; margin: 0 auto; font-size: 12px; }
+      .print-thermal { width: 80mm; max-width: 80mm; margin: 0 auto; font-size: 12px; color: #000; }
       .print-rx { max-width: 190mm; margin: 0 auto; font-size: 14px; }
-      @page { margin: 4mm; }
+      @page { margin: 3mm; }
     }
   </style>
 </head>
@@ -251,6 +255,12 @@
       return normalizeDigits(val).replace(/[^0-9+]/g, '');
     }
 
+    function getClinicWhatsAppPhone(clinic) {
+      if (!clinic) return '';
+      const wp = String(clinic.whatsappPhone || '').trim();
+      return wp || String(clinic.phone || '').trim();
+    }
+
     function todayISO() { return new Date().toISOString().split('T')[0]; }
     function addDays(dateStr, days) {
       const d = new Date(dateStr);
@@ -295,7 +305,11 @@
     const state = {
       clinicsMap: {},
       clinicDataMap: {},
+      printQueueMap: {},
       activeListenerId: null,
+      activePrintListenerId: null,
+      seenPrintJobIds: {},
+      activePrintModalJobId: null,
       cloudOnline: false,
       session: null,
       authMode: 'login',
@@ -321,6 +335,7 @@
         name: 'عيادة النور التخصصية لطب الأسنان',
         doctor: 'د. أحمد العيساوي',
         phone: '07712345678',
+        whatsappPhone: '07712345678',
         governorate: 'ديالى - بعقوبة',
         email: 'doctor@mina-os.com',
         password: '123456',
@@ -440,13 +455,14 @@
     }
 
     // =========================================================================
-    // 5. REAL-TIME FIREBASE SYNC & LOCALSTORAGE CACHE LAYER
+    // 5. REAL-TIME FIREBASE SYNC, PRINT QUEUE & LOCALSTORAGE CACHE LAYER
     // =========================================================================
     function saveLocalCache() {
       try {
         localStorage.setItem(CACHE_KEY, JSON.stringify({
           clinicsMap: state.clinicsMap,
-          clinicDataMap: state.clinicDataMap
+          clinicDataMap: state.clinicDataMap,
+          printQueueMap: state.printQueueMap
         }));
       } catch (e) {}
     }
@@ -462,6 +478,7 @@
               state.clinicDataMap[k] = normalizeClinicData(parsed.clinicDataMap[k]);
             });
           }
+          if (parsed.printQueueMap) state.printQueueMap = parsed.printQueueMap;
         }
         const savedSession = localStorage.getItem(SESSION_KEY);
         if (savedSession) state.session = JSON.parse(savedSession);
@@ -506,13 +523,120 @@
     async function deleteClinicEverywhere(clinicId) {
       delete state.clinicsMap[clinicId];
       delete state.clinicDataMap[clinicId];
+      delete state.printQueueMap[clinicId];
       saveLocalCache();
       if (rtdb) {
         try {
           await rtdb.ref(`${DB_ROOT}/clinics/${clinicId}`).remove();
           await rtdb.ref(`${DB_ROOT}/clinicData/${clinicId}`).remove();
+          await rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}`).remove();
         } catch (err) {}
       }
+    }
+
+    function getPendingPrintJobs(clinicId) {
+      const map = state.printQueueMap[clinicId] || {};
+      return Object.values(map)
+        .filter(j => j && j.status === 'pending')
+        .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    }
+
+    async function enqueuePrintJob(clinicId, jobPayload) {
+      const jobId = 'pj_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+      const job = {
+        ...jobPayload,
+        id: jobId,
+        status: 'pending',
+        createdAt: Date.now()
+      };
+      if (!state.printQueueMap[clinicId]) state.printQueueMap[clinicId] = {};
+      state.printQueueMap[clinicId][jobId] = job;
+      saveLocalCache();
+
+      if (rtdb) {
+        try {
+          await rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}/${jobId}`).set(job);
+        } catch (err) {
+          console.error('RTDB printQueue push error:', err);
+          showToast('تم حفظ طلب الطباعة محلياً (تحقق من قواعد Firebase)', 'warning');
+        }
+      }
+      return job;
+    }
+
+    async function markPrintJobPrinted(clinicId, jobId) {
+      const printedAt = Date.now();
+      if (state.printQueueMap[clinicId] && state.printQueueMap[clinicId][jobId]) {
+        state.printQueueMap[clinicId][jobId].status = 'printed';
+        state.printQueueMap[clinicId][jobId].printedAt = printedAt;
+      }
+      saveLocalCache();
+
+      if (rtdb) {
+        try {
+          await rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}/${jobId}`).update({
+            status: 'printed',
+            printedAt
+          });
+        } catch (err) {
+          console.error('RTDB printQueue update error:', err);
+        }
+      }
+    }
+
+    function checkAndShowPendingPrintJob(clinicId) {
+      if (state.session?.role !== 'secretary' || state.session?.clinicId !== clinicId) return;
+      const clinic = getActiveClinicMeta();
+      if (!clinic || isClinicLocked(clinic)) return;
+
+      const pendingJobs = getPendingPrintJobs(clinicId);
+      if (pendingJobs.length === 0) {
+        if (state.activePrintModalJobId) {
+          state.activePrintModalJobId = null;
+          closeModal();
+        }
+        return;
+      }
+
+      let hasBrandNewJob = false;
+      pendingJobs.forEach(j => {
+        if (!state.seenPrintJobIds[j.id]) {
+          state.seenPrintJobIds[j.id] = true;
+          hasBrandNewJob = true;
+        }
+      });
+
+      if (hasBrandNewJob) {
+        playNotificationChime();
+        const newest = pendingJobs[pendingJobs.length - 1];
+        showToast(`🖨️ طلب طباعة جديد من الطبيب: ${newest.typeLabel} — ${newest.patientName}`, 'info');
+      }
+
+      const activeStillPending = pendingJobs.some(j => j.id === state.activePrintModalJobId);
+      if (!activeStillPending) {
+        const nextJob = pendingJobs[0];
+        state.activePrintModalJobId = nextJob.id;
+        openSecretaryPrintJobModal(nextJob);
+      }
+    }
+
+    function attachPrintQueueListener(clinicId) {
+      if (!rtdb || !clinicId || state.activePrintListenerId === clinicId) return;
+      if (state.activePrintListenerId) {
+        rtdb.ref(`${DB_ROOT}/printQueue/${state.activePrintListenerId}`).off();
+      }
+      state.activePrintListenerId = clinicId;
+
+      rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}`).on('value', (snap) => {
+        state.printQueueMap[clinicId] = snap.val() || {};
+        saveLocalCache();
+        if (state.session?.role === 'secretary') {
+          checkAndShowPendingPrintJob(clinicId);
+          render();
+        }
+      }, (err) => {
+        console.error('RTDB printQueue listener error:', err);
+      });
     }
 
     function attachClinicDataListener(clinicId) {
@@ -543,6 +667,18 @@
       });
     }
 
+    function switchRole(role, clinicId) {
+      state.activePrintModalJobId = null;
+      closeModal();
+      saveSession({ role, clinicId });
+      attachClinicDataListener(clinicId);
+      attachPrintQueueListener(clinicId);
+      render();
+      if (role === 'secretary') {
+        setTimeout(() => checkAndShowPendingPrintJob(clinicId), 80);
+      }
+    }
+
     function initRealtimeDatabase() {
       loadLocalCache();
 
@@ -555,6 +691,9 @@
         }
         state.isReady = true;
         render();
+        if (state.session?.role === 'secretary' && state.session?.clinicId) {
+          checkAndShowPendingPrintJob(state.session.clinicId);
+        }
         return;
       }
 
@@ -584,6 +723,7 @@
 
         if (state.session?.clinicId) {
           attachClinicDataListener(state.session.clinicId);
+          attachPrintQueueListener(state.session.clinicId);
         }
 
         state.isReady = true;
@@ -630,6 +770,7 @@
       root.classList.add('hidden');
       root.classList.remove('flex');
       root.innerHTML = '';
+      state.activePrintModalJobId = null;
     }
 
     document.getElementById('modal-root').addEventListener('click', (e) => {
@@ -816,45 +957,60 @@
     }
 
     // =========================================================================
-    // 8. PRINTING ENGINE (80mm Thermal Receipts, Daily Report, E-Prescription)
+    // 8. PRINTING ENGINE (SECRETARY-ONLY 80mm THERMAL & REAL-TIME PRINT QUEUE)
     // =========================================================================
     function printThermalPatientReceipt(patientId) {
+      if (state.session?.role !== 'secretary') {
+        showToast('الطباعة الحرارية متاحة في واجهة السكرتير فقط', 'warning');
+        return;
+      }
       const clinic = getActiveClinicMeta();
       const cData = getActiveClinicData();
       const p = cData.patients.find(x => x.id === patientId);
       if (!p) return;
       const rem = Math.max(0, sanitizeNumber(p.totalCost) - sanitizeNumber(p.paid));
+      const waPhone = getClinicWhatsAppPhone(clinic);
       document.getElementById('print-area').innerHTML = `
         <div class="print-thermal" dir="rtl">
           <div style="text-align:center; border-bottom:1px dashed #000; padding-bottom:8px; margin-bottom:8px;">
             <div style="font-weight:bold; font-size:15px;">${escapeHTML(clinic.name)}</div>
-            <div style="font-size:11px;">${escapeHTML(clinic.doctor)} • ${escapeHTML(clinic.phone)}</div>
-            <div style="font-size:11px; margin-top:4px;">وصل استلام مالي — ${todayISO()}</div>
+            <div style="font-size:11px;">${escapeHTML(clinic.doctor)}</div>
+            ${waPhone ? `<div style="font-size:11px; margin-top:2px;">واتساب العيادة: <span dir="ltr">${escapeHTML(waPhone)}</span></div>` : ''}
+            <div style="font-size:11px; margin-top:4px; font-weight:bold;">وصل استلام مالي — ${todayISO()}</div>
           </div>
           <div style="margin-bottom:8px; line-height:1.7;">
             <div><strong>المراجع:</strong> ${escapeHTML(p.name)}</div>
-            <div><strong>الهاتف:</strong> ${escapeHTML(p.phone)}</div>
+            <div><strong>الهاتف:</strong> <span dir="ltr">${escapeHTML(p.phone)}</span></div>
           </div>
           <div style="border-top:1px dashed #000; border-bottom:1px dashed #000; padding:8px 0; line-height:1.8;">
             <div style="display:flex; justify-content:space-between;"><span>الكلفة الكلية:</span><strong>${formatIQDPlain(p.totalCost)}</strong></div>
             <div style="display:flex; justify-content:space-between;"><span>الواصل:</span><strong>${formatIQDPlain(p.paid)}</strong></div>
             <div style="display:flex; justify-content:space-between;"><span>المتبقي:</span><strong>${formatIQDPlain(rem)}</strong></div>
           </div>
-          <div style="text-align:center; font-size:10px; margin-top:10px;">شكراً لثقتكم بنا • نظام مِينا OS</div>
+          <div style="text-align:center; font-size:10px; margin-top:10px;">
+            <div>شكراً لثقتكم بنا • نظام مِينا OS</div>
+            ${waPhone ? `<div style="margin-top:2px;">للتواصل واتساب: <span dir="ltr">${escapeHTML(waPhone)}</span></div>` : ''}
+          </div>
         </div>
       `;
       window.print();
     }
 
     function printDailyClosingReport() {
+      if (state.session?.role !== 'secretary') {
+        showToast('الطباعة الحرارية متاحة في واجهة السكرتير فقط', 'warning');
+        return;
+      }
       const clinic = getActiveClinicMeta();
       const cData = getActiveClinicData();
-      const stats = getTodayStats(clinic, cData, state.session?.role === 'doctor' ? state.doctorFilterId : 'all');
+      const stats = getTodayStats(clinic, cData, 'all');
+      const waPhone = getClinicWhatsAppPhone(clinic);
       document.getElementById('print-area').innerHTML = `
         <div class="print-thermal" dir="rtl">
           <div style="text-align:center; border-bottom:1px dashed #000; padding-bottom:8px; margin-bottom:8px;">
             <div style="font-weight:bold; font-size:15px;">${escapeHTML(clinic.name)}</div>
-            <div style="font-size:12px; font-weight:bold;">تقرير إغلاق الصندوق اليومي</div>
+            ${waPhone ? `<div style="font-size:11px;">واتساب العيادة: <span dir="ltr">${escapeHTML(waPhone)}</span></div>` : ''}
+            <div style="font-size:12px; font-weight:bold; margin-top:3px;">تقرير إغلاق الصندوق اليومي</div>
             <div style="font-size:11px;">التاريخ: ${stats.today}</div>
           </div>
           <div style="line-height:1.8; border-bottom:1px dashed #000; padding-bottom:8px; margin-bottom:8px;">
@@ -872,7 +1028,130 @@
       window.print();
     }
 
-    function printPrescription(patientId) {
+    function buildThermalPrintJobHTML(clinic, job) {
+      const waPhone = getClinicWhatsAppPhone(clinic);
+      const headerHTML = `
+        <div style="text-align:center; border-bottom:1px dashed #000; padding-bottom:8px; margin-bottom:8px;">
+          <div style="font-weight:bold; font-size:15px;">${escapeHTML(clinic.name)}</div>
+          <div style="font-size:11px;">${escapeHTML(job.doctorName || clinic.doctor)}</div>
+          ${waPhone ? `<div style="font-size:11px; margin-top:2px;">واتساب العيادة: <span dir="ltr">${escapeHTML(waPhone)}</span></div>` : ''}
+          <div style="font-size:12px; font-weight:bold; margin-top:5px;">${job.type === 'prescription' ? 'وصفة طبية (Rx)' : 'وصل علاج أسنان'}</div>
+          <div style="font-size:10px; margin-top:2px;">التاريخ: ${escapeHTML(job.date || todayISO())}${job.time ? ` • ${escapeHTML(job.time)}` : ''}</div>
+        </div>
+        <div style="margin-bottom:8px; line-height:1.65; font-size:12px;">
+          <div><strong>المراجع:</strong> ${escapeHTML(job.patientName)}</div>
+          ${job.patientPhone ? `<div><strong>الهاتف:</strong> <span dir="ltr">${escapeHTML(job.patientPhone)}</span></div>` : ''}
+        </div>
+      `;
+
+      let bodyHTML = '';
+      if (job.type === 'prescription') {
+        const drugs = toArray(job.drugs);
+        bodyHTML = `
+          <div style="border-top:1px dashed #000; border-bottom:1px dashed #000; padding:8px 0;">
+            <div style="font-weight:bold; font-size:12px; margin-bottom:6px; display:flex; justify-content:space-between;">
+              <span>الأدوية والجرعات:</span>
+              <span style="font-family:Inter,sans-serif;">Rx</span>
+            </div>
+            ${drugs.map((d, i) => `
+              <div style="padding:5px 0; ${i < drugs.length - 1 ? 'border-bottom:1px dotted #94A3B8;' : ''}">
+                <div style="font-weight:bold; font-size:12px; font-family:Inter,sans-serif;" dir="ltr">${i + 1}. ${escapeHTML(d.name)}</div>
+                <div style="font-size:11px; margin-top:2px;">الجرعة: ${escapeHTML(d.dose)}</div>
+              </div>
+            `).join('')}
+          </div>
+          <div style="text-align:center; font-size:10px; margin-top:10px; line-height:1.6;">
+            <div>نتمنى لكم الشفاء العاجل 🦷</div>
+            ${waPhone ? `<div>للاستفسار واتساب: <span dir="ltr">${escapeHTML(waPhone)}</span></div>` : ''}
+          </div>
+        `;
+      } else {
+        bodyHTML = `
+          <div style="border-top:1px dashed #000; border-bottom:1px dashed #000; padding:8px 0; line-height:1.8; font-size:12px;">
+            <div style="display:flex; justify-content:space-between;"><span>رقم السن:</span><strong>#${escapeHTML(job.toothNum || '-')}</strong></div>
+            <div style="display:flex; justify-content:space-between;"><span>الإجراء العلاجي:</span><strong>${escapeHTML(job.treatmentLabel || '')}</strong></div>
+            ${job.treatmentNote ? `<div style="font-size:11px; margin-top:4px; border-top:1px dotted #94A3B8; padding-top:4px;"><strong>ملاحظة:</strong> ${escapeHTML(job.treatmentNote)}</div>` : ''}
+          </div>
+          <div style="border-bottom:1px dashed #000; padding:8px 0; line-height:1.8; font-size:12px;">
+            <div style="display:flex; justify-content:space-between;"><span>كلفة العلاج:</span><strong>${formatIQDPlain(job.cost)}</strong></div>
+            ${sanitizeNumber(job.paidNow) > 0 ? `<div style="display:flex; justify-content:space-between;"><span>الدفعة المستلمة:</span><strong>${formatIQDPlain(job.paidNow)}</strong></div>` : ''}
+            ${job.totalCost !== undefined ? `<div style="display:flex; justify-content:space-between;"><span>الكلفة الكلية للملف:</span><strong>${formatIQDPlain(job.totalCost)}</strong></div>` : ''}
+            ${job.totalPaid !== undefined ? `<div style="display:flex; justify-content:space-between;"><span>إجمالي الواصل:</span><strong>${formatIQDPlain(job.totalPaid)}</strong></div>` : ''}
+            ${job.remaining !== undefined ? `<div style="display:flex; justify-content:space-between;"><span>المتبقي:</span><strong>${formatIQDPlain(job.remaining)}</strong></div>` : ''}
+          </div>
+          <div style="text-align:center; font-size:10px; margin-top:10px; line-height:1.6;">
+            <div>شكراً لثقتكم بنا • نظام مِينا OS</div>
+            ${waPhone ? `<div>للتواصل واتساب: <span dir="ltr">${escapeHTML(waPhone)}</span></div>` : ''}
+          </div>
+        `;
+      }
+
+      return `<div class="print-thermal" dir="rtl">${headerHTML}${bodyHTML}</div>`;
+    }
+
+    function openSecretaryPrintJobModal(job) {
+      const clinic = getActiveClinicMeta();
+      if (!clinic || !job) return;
+      const pendingCount = getPendingPrintJobs(clinic.id).length;
+      const thermalHTML = buildThermalPrintJobHTML(clinic, job);
+
+      openModal(`
+        <div class="p-5 sm:p-6 space-y-4">
+          <div class="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div class="flex items-center gap-2.5">
+              <div class="w-10 h-10 rounded-xl bg-teal-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+                <i class="fa-solid fa-print"></i>
+              </div>
+              <div>
+                <h3 class="font-bold text-slate-900 text-sm sm:text-base">طلب طباعة حرارية من الطبيب</h3>
+                <div class="flex items-center gap-2 mt-0.5">
+                  <span class="px-2 py-0.5 rounded-md text-[11px] font-bold ${job.type === 'prescription' ? 'bg-teal-100 text-teal-800' : 'bg-amber-100 text-amber-800'}">${escapeHTML(job.typeLabel || (job.type === 'prescription' ? 'وصفة طبية' : 'وصل علاج'))}</span>
+                  ${pendingCount > 1 ? `<span class="text-[11px] font-bold text-slate-500">في الانتظار: ${pendingCount}</span>` : ''}
+                </div>
+              </div>
+            </div>
+            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 px-2 py-1 text-sm">✕</button>
+          </div>
+
+          <div class="bg-slate-100/90 p-3 sm:p-4 rounded-2xl border border-slate-200 flex justify-center overflow-x-auto">
+            <div class="bg-white border border-dashed border-slate-300 shadow-sm p-3.5 rounded-lg text-slate-900" style="width: 80mm; max-width: 100%;">
+              ${thermalHTML}
+            </div>
+          </div>
+
+          <button type="button" onclick="executeSecretaryPrintJob('${job.id}')" class="w-full py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl shadow-md shadow-teal-600/20 transition flex items-center justify-center gap-2 text-sm">
+            <i class="fa-solid fa-print"></i>
+            <span>طباعة الآن</span>
+          </button>
+        </div>
+      `);
+    }
+
+    async function executeSecretaryPrintJob(jobId) {
+      const clinic = getActiveClinicMeta();
+      if (!clinic) return;
+      const job = state.printQueueMap[clinic.id]?.[jobId];
+      if (!job) {
+        closeModal();
+        render();
+        return;
+      }
+
+      document.getElementById('print-area').innerHTML = buildThermalPrintJobHTML(clinic, job);
+      window.print();
+
+      await markPrintJobPrinted(clinic.id, jobId);
+      closeModal();
+      showToast('تمت الطباعة وتحويل الطلب إلى مكتمل ✅', 'success');
+      render();
+
+      const remainingPending = getPendingPrintJobs(clinic.id);
+      if (remainingPending.length > 0) {
+        setTimeout(() => checkAndShowPendingPrintJob(clinic.id), 250);
+      }
+    }
+
+    async function sendRxToSecretaryPrintQueue(patientId) {
       const clinic = getActiveClinicMeta();
       const cData = getActiveClinicData();
       const p = cData.patients.find(x => x.id === patientId);
@@ -880,34 +1159,20 @@
         showToast('أضف دواءً واحداً على الأقل للوصفة أولاً', 'warning');
         return;
       }
-      document.getElementById('print-area').innerHTML = `
-        <div class="print-rx" dir="rtl">
-          <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:2px solid #0D9488; padding-bottom:12px; margin-bottom:16px;">
-            <div>
-              <div style="font-size:20px; font-weight:bold; color:#0D9488;">${escapeHTML(clinic.name)}</div>
-              <div style="font-size:13px; color:#334155;">${escapeHTML(clinic.doctor)} • هاتف: ${escapeHTML(clinic.phone)}</div>
-            </div>
-            <div style="font-size:24px; font-weight:bold; color:#0F172A; font-family:Inter,sans-serif;">Rx</div>
-          </div>
-          <div style="display:flex; justify-content:space-between; background:#F8FAFC; padding:10px; border-radius:8px; margin-bottom:18px; font-size:13px;">
-            <div><strong>اسم المريض:</strong> ${escapeHTML(p.name)}</div>
-            <div><strong>التاريخ:</strong> ${todayISO()}</div>
-          </div>
-          <div>
-            ${state.rxDraft.map((d, i) => `
-              <div style="padding:10px 0; border-bottom:1px solid #E2E8F0;">
-                <div style="font-weight:bold; font-size:15px; font-family:Inter,sans-serif;" dir="ltr">${i + 1}. ${escapeHTML(d.name)}</div>
-                <div style="font-size:13px; color:#334155; margin-top:4px;">الجرعة: ${escapeHTML(d.dose)}</div>
-              </div>
-            `).join('')}
-          </div>
-          <div style="margin-top:40px; display:flex; justify-content:space-between; font-size:12px; color:#64748B;">
-            <span>توقيع وختم الطبيب: ________________</span>
-            <span>نتمنى لكم الشفاء العاجل 🦷</span>
-          </div>
-        </div>
-      `;
-      window.print();
+
+      await enqueuePrintJob(clinic.id, {
+        type: 'prescription',
+        typeLabel: 'وصفة طبية',
+        patientId: p.id,
+        patientName: p.name,
+        patientPhone: p.phone || '',
+        doctorName: clinic.doctor,
+        drugs: state.rxDraft.map(d => ({ name: d.name, dose: d.dose })),
+        date: todayISO(),
+        time: new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' })
+      });
+
+      showToast('تم إرسال الوصفة الطبية للطباعة عند السكرتير فوراً ✅', 'success');
     }
 
     // =========================================================================
@@ -1076,8 +1341,12 @@
       if (!demo) return showToast('لا توجد عيادة تجريبية حالياً', 'error');
       saveSession({ role, clinicId: demo.id });
       attachClinicDataListener(demo.id);
+      attachPrintQueueListener(demo.id);
       showToast(role === 'doctor' ? 'تم الدخول إلى واجهة الطبيب التجريبية' : 'تم الدخول إلى واجهة السكرتير التجريبية', 'success');
       render();
+      if (role === 'secretary') {
+        setTimeout(() => checkAndShowPendingPrintJob(demo.id), 120);
+      }
     }
 
     function handleClinicLogin(e) {
@@ -1097,6 +1366,7 @@
       if (docClinic) {
         saveSession({ role: 'doctor', clinicId: docClinic.id });
         attachClinicDataListener(docClinic.id);
+        attachPrintQueueListener(docClinic.id);
         showToast(`أهلاً بك ${docClinic.doctor}`, 'success');
         render();
         return;
@@ -1106,8 +1376,10 @@
       if (secClinic) {
         saveSession({ role: 'secretary', clinicId: secClinic.id });
         attachClinicDataListener(secClinic.id);
+        attachPrintQueueListener(secClinic.id);
         showToast(`تم تسجيل الدخول لواجهة السكرتير — ${secClinic.name}`, 'success');
         render();
+        setTimeout(() => checkAndShowPendingPrintJob(secClinic.id), 120);
         return;
       }
 
@@ -1135,6 +1407,7 @@
       const newMeta = {
         id: cid,
         name, doctor, governorate, phone,
+        whatsappPhone: phone,
         email, password,
         secretaryEmail,
         secretaryPassword: password,
@@ -1161,6 +1434,7 @@
 
       saveSession({ role: 'doctor', clinicId: cid });
       attachClinicDataListener(cid);
+      attachPrintQueueListener(cid);
       render();
 
       openModal(`
@@ -1187,6 +1461,12 @@
         rtdb.ref(`${DB_ROOT}/clinicData/${state.activeListenerId}`).off();
         state.activeListenerId = null;
       }
+      if (state.activePrintListenerId && rtdb) {
+        rtdb.ref(`${DB_ROOT}/printQueue/${state.activePrintListenerId}`).off();
+        state.activePrintListenerId = null;
+      }
+      state.activePrintModalJobId = null;
+      closeModal();
       saveSession(null);
       render();
     }
@@ -1305,6 +1585,15 @@
       render();
     }
 
+    function reopenPendingPrintJob(jobId) {
+      const clinic = getActiveClinicMeta();
+      if (!clinic) return;
+      const job = state.printQueueMap[clinic.id]?.[jobId];
+      if (!job || job.status !== 'pending') return;
+      state.activePrintModalJobId = job.id;
+      openSecretaryPrintJobModal(job);
+    }
+
     function renderSecretaryApp() {
       const clinic = getActiveClinicMeta();
       if (!clinic) { logout(); return ''; }
@@ -1316,6 +1605,7 @@
       const waitingCount = todayQueue.filter(a => a.status === 'waiting').length;
       const consultCashToday = todayQueue.filter(a => a.consultationPaid).reduce((s, a) => s + sanitizeNumber(a.consultationFee), 0);
       const stats = getTodayStats(clinic, cData, 'all');
+      const pendingPrintJobs = getPendingPrintJobs(clinic.id);
 
       const secTabs = [
         { id: 'booking', label: 'الحجز', icon: 'fa-plus-circle' },
@@ -1346,7 +1636,7 @@
                 <div class="flex items-center gap-1.5 font-semibold truncate ${state.cloudOnline ? 'text-emerald-300' : 'text-amber-300'}">
                   <span>${state.cloudOnline ? 'متصل بالسحابة لحظياً 🟢' : 'جاري المزامنة السحابية 🟡'}</span>
                 </div>
-                <button onclick="saveSession({role:'doctor', clinicId:'${clinic.id}'}); attachClinicDataListener('${clinic.id}'); render();" class="shrink-0 px-2.5 py-1 bg-teal-600/30 hover:bg-teal-600/50 text-teal-200 border border-teal-500/30 rounded-lg font-bold transition flex items-center gap-1">
+                <button onclick="switchRole('doctor', '${clinic.id}')" class="shrink-0 px-2.5 py-1 bg-teal-600/30 hover:bg-teal-600/50 text-teal-200 border border-teal-500/30 rounded-lg font-bold transition flex items-center gap-1">
                   <i class="fa-solid fa-user-doctor"></i>
                   <span>التبديل لشاشة الطبيب</span>
                 </button>
@@ -1367,6 +1657,24 @@
           </header>
 
           <main class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-5 space-y-5 fade-in">
+            ${pendingPrintJobs.length > 0 ? `
+              <div class="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+                <div class="flex items-center gap-2.5 text-amber-950">
+                  <div class="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 animate-pulse">
+                    <i class="fa-solid fa-print"></i>
+                  </div>
+                  <div>
+                    <div class="font-bold text-xs sm:text-sm">طلبات طباعة واردة من الطبيب (${pendingPrintJobs.length})</div>
+                    <div class="text-[11px] text-amber-800">${escapeHTML(pendingPrintJobs[0].typeLabel)} — ${escapeHTML(pendingPrintJobs[0].patientName)}</div>
+                  </div>
+                </div>
+                <button onclick="reopenPendingPrintJob('${pendingPrintJobs[0].id}')" class="shrink-0 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl shadow-sm transition flex items-center justify-center gap-1.5">
+                  <i class="fa-solid fa-print"></i>
+                  <span>فتح للطباعة الآن</span>
+                </button>
+              </div>
+            ` : ''}
+
             <div class="grid grid-cols-3 gap-2.5 sm:gap-4">
               <div class="bg-white p-3 sm:p-4 rounded-2xl border border-slate-200/80 shadow-sm text-center">
                 <div class="text-[11px] text-slate-500 font-bold">بانتظار الطبيب</div>
@@ -1618,7 +1926,7 @@
             </nav>
 
             <div class="p-3.5 border-t border-slate-800 space-y-2">
-              <button onclick="saveSession({role:'secretary', clinicId:'${clinic.id}'}); render();" class="w-full py-2 bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+              <button onclick="switchRole('secretary', '${clinic.id}')" class="w-full py-2 bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
                 <i class="fa-solid fa-headset"></i> التبديل لواجهة السكرتير
               </button>
               <button onclick="triggerPWAInstall()" class="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl transition">📲 تثبيت التطبيق</button>
@@ -1684,9 +1992,6 @@
                 <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
                 <h3 class="font-bold text-slate-900 text-sm sm:text-base">قائمة الانتظار المباشرة (${stats.rows.length})</h3>
               </div>
-              <button onclick="printDailyClosingReport()" class="px-3.5 py-2 bg-[#0F172A] text-white text-xs font-bold rounded-xl flex items-center gap-1.5">
-                <i class="fa-solid fa-print text-teal-400"></i> طباعة تقرير اليومية
-              </button>
             </div>
 
             ${stats.rows.length === 0 ? `<div class="p-10 text-center text-slate-400 text-sm">لا يوجد مراجعون في قائمة اليوم حالياً.</div>` : `
@@ -1787,7 +2092,6 @@
               <button onclick="openEditAlertsModal('${p.id}')" class="px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-xl">⚠️ التنبيهات الطبية</button>
               <button onclick="state.doctorTab='rx'; render();" class="px-3 py-2 bg-teal-50 hover:bg-teal-100 text-teal-800 text-xs font-bold rounded-xl">💊 كتابة وصفة (Rx)</button>
               <button onclick="openAddPaymentModal('${p.id}')" class="px-3 py-2 bg-teal-600 text-white text-xs font-bold rounded-xl">💵 دفعة</button>
-              <button onclick="printThermalPatientReceipt('${p.id}')" class="px-3 py-2 bg-slate-900 text-white text-xs font-bold rounded-xl">🖨️ وصل</button>
             </div>
           </div>
 
@@ -1882,7 +2186,7 @@
                 ${patients.map(x => `<option value="${x.id}" ${x.id === p.id ? 'selected' : ''}>${escapeHTML(x.name)}</option>`).join('')}
               </select>
             </div>
-            <span class="text-xs font-bold text-teal-700 bg-teal-50 px-3 py-1.5 rounded-xl">وصفة إلكترونية جاهزة للطباعة أو واتساب</span>
+            <span class="text-xs font-bold text-teal-700 bg-teal-50 px-3 py-1.5 rounded-xl">وصفة إلكترونية جاهزة للإرسال للسكرتير أو واتساب</span>
           </div>
 
           <div class="grid lg:grid-cols-12 gap-4">
@@ -1927,9 +2231,15 @@
                   </div>
                 `}
               </div>
-              <div class="grid grid-cols-2 gap-2 pt-3 border-t">
-                <button onclick="printPrescription('${p.id}')" class="py-2.5 bg-slate-900 text-white text-xs font-bold rounded-xl">🖨️ طباعة الوصفة</button>
-                <button onclick="sendRxWhatsApp('${p.id}')" class="py-2.5 bg-emerald-600 text-white text-xs font-bold rounded-xl">📱 إرسال واتساب</button>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-3 border-t">
+                <button onclick="sendRxToSecretaryPrintQueue('${p.id}')" class="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 transition">
+                  <i class="fa-solid fa-print text-teal-400"></i>
+                  <span>إرسال للطباعة عند السكرتير</span>
+                </button>
+                <button onclick="sendRxWhatsApp('${p.id}')" class="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 transition">
+                  <i class="fa-brands fa-whatsapp"></i>
+                  <span>إرسال واتساب</span>
+                </button>
               </div>
             </div>
           </div>
@@ -1938,6 +2248,7 @@
     }
 
     function renderDailyCashboxTab(clinic, cData, stats) {
+      const isSecretary = state.session?.role === 'secretary';
       return `
         <div class="space-y-5">
           <div class="flex flex-wrap items-center justify-between gap-3">
@@ -1945,9 +2256,11 @@
               <h3 class="text-base sm:text-lg font-bold text-slate-900">الصندوق اليومي وإغلاق اليومية (${stats.today})</h3>
               <p class="text-xs text-slate-500">كشف دقيق بحساب مراجعي اليوم فقط</p>
             </div>
-            <button onclick="printDailyClosingReport()" class="px-4 py-2.5 bg-[#0F172A] text-white text-xs font-bold rounded-xl flex items-center gap-2">
-              <i class="fa-solid fa-print text-teal-400"></i> طباعة تقرير اليومية (إغلاق الصندوق)
-            </button>
+            ${isSecretary ? `
+              <button onclick="printDailyClosingReport()" class="px-4 py-2.5 bg-[#0F172A] text-white text-xs font-bold rounded-xl flex items-center gap-2">
+                <i class="fa-solid fa-print text-teal-400"></i> طباعة تقرير اليومية (إغلاق الصندوق)
+              </button>
+            ` : ''}
           </div>
 
           <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -2007,7 +2320,6 @@
                       </div>
                       <div class="flex gap-1.5">
                         <button onclick="openAddPaymentModal('${p.id}')" class="px-2.5 py-1.5 bg-teal-600 text-white text-xs font-bold rounded-xl">💵 دفعة</button>
-                        <button onclick="printThermalPatientReceipt('${p.id}')" class="px-2.5 py-1.5 bg-slate-900 text-white text-xs font-bold rounded-xl">🖨️</button>
                         <button onclick="shareReceiptWhatsApp('${p.id}')" class="px-2.5 py-1.5 bg-emerald-50 text-emerald-700 text-xs font-bold rounded-xl"><i class="fa-brands fa-whatsapp"></i></button>
                       </div>
                     </div>
@@ -2132,6 +2444,11 @@
                 <input id="set-clinic-name" required value="${escapeHTML(clinic.name)}" class="w-full px-3.5 py-2.5 rounded-xl border text-sm" />
               </div>
               <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">رقم واتساب العيادة / السكرتارية</label>
+                <input id="set-whatsapp-phone" dir="ltr" placeholder="077xxxxxxxx" value="${escapeHTML(clinic.whatsappPhone || clinic.phone || '')}" class="w-full px-3.5 py-2.5 rounded-xl border text-sm font-en text-right" />
+                <p class="text-[11px] text-slate-500 mt-1">يُعتمد تلقائياً في ترويسة الوصولات والوصفات الطبية وتوقيع رسائل الواتساب للمرضى.</p>
+              </div>
+              <div>
                 <label class="block text-xs font-bold text-slate-700 mb-1">بريد السكرتير</label>
                 <input id="set-sec-email" type="email" required dir="ltr" value="${escapeHTML(clinic.secretaryEmail || '')}" class="w-full px-3.5 py-2.5 rounded-xl border text-sm font-en" />
               </div>
@@ -2139,7 +2456,7 @@
                 <label class="block text-xs font-bold text-slate-700 mb-1">كلمة مرور السكرتير</label>
                 <input id="set-sec-pass" required dir="ltr" value="${escapeHTML(clinic.secretaryPassword || '')}" class="w-full px-3.5 py-2.5 rounded-xl border text-sm font-en" />
               </div>
-              <button type="submit" class="w-full py-2.5 bg-teal-600 text-white font-bold rounded-xl text-sm">حفظ التغييرات</button>
+              <button type="submit" class="w-full py-2.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-sm transition">حفظ التغييرات</button>
             </form>
           </div>
 
@@ -2210,7 +2527,9 @@
       if (!p || state.rxDraft.length === 0) return showToast('أضف دواءً للوصفة أولاً', 'warning');
       const phone = sanitizePhone(p.phone).replace(/^0/, '964');
       const drugsText = state.rxDraft.map((d, i) => `${i + 1}. *${d.name}*\n   الجرعة: ${d.dose}`).join('\n');
-      const msg = `💊 *وصفة طبية — ${clinic.name}*\nالمراجع: ${p.name}\nالتاريخ: ${todayISO()}\n\n${drugsText}\n\nنتمنى لكم الشفاء العاجل 🦷`;
+      const waPhone = getClinicWhatsAppPhone(clinic);
+      const signature = waPhone ? `\n📞 للتواصل والاستفسار (واتساب العيادة): ${waPhone}` : '';
+      const msg = `💊 *وصفة طبية — ${clinic.name}*\nالمراجع: ${p.name}\nالتاريخ: ${todayISO()}\n\n${drugsText}\n\nنتمنى لكم الشفاء العاجل 🦷${signature}`;
       window.open(`https://wa.me/${phone}?text=${encodeURIComponent(msg)}`, '_blank');
     }
 
@@ -2277,29 +2596,37 @@
             <input id="tooth-paid-now" type="text" inputmode="numeric" value="0" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num" />
           </div>
           <textarea id="tooth-note" rows="2" placeholder="ملاحظات الطبيب..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">${escapeHTML(ex.note || '')}</textarea>
-          <button type="submit" class="w-full py-2.5 bg-teal-600 text-white font-bold rounded-xl text-sm">حفظ العلاج</button>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+            <button type="submit" class="w-full py-2.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-sm transition">حفظ العلاج</button>
+            <button type="button" onclick="saveAndSendToothToPrintQueue('${patientId}', '${toothNum}')" class="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition">
+              <i class="fa-solid fa-print text-teal-400"></i>
+              <span>إرسال للطباعة عند السكرتير</span>
+            </button>
+          </div>
         </form>
       `);
     }
 
-    async function saveToothTreatment(e, patientId, toothNum) {
-      e.preventDefault();
+    async function persistToothTreatmentData(patientId, toothNum) {
       const clinic = getActiveClinicMeta();
       const cData = getActiveClinicData();
       const p = cData.patients.find(x => x.id === patientId);
+      if (!p) return null;
       if (!p.teeth) p.teeth = {};
       const oldCost = sanitizeNumber(p.teeth[toothNum]?.cost);
+      const statusKey = document.getElementById('tooth-status').value;
       const newCost = sanitizeNumber(document.getElementById('tooth-cost').value);
       const paidNow = sanitizeNumber(document.getElementById('tooth-paid-now').value);
       const doctorId = document.getElementById('tooth-doc').value;
+      const note = document.getElementById('tooth-note').value.trim();
       const diff = newCost - oldCost;
 
       p.teeth[toothNum] = {
-        status: document.getElementById('tooth-status').value,
+        status: statusKey,
         cost: newCost,
         doctorId,
         date: todayISO(),
-        note: document.getElementById('tooth-note').value.trim()
+        note
       };
       p.totalCost = Math.max(0, sanitizeNumber(p.totalCost) + diff);
       if (paidNow > 0) {
@@ -2311,8 +2638,53 @@
       if (todayApt) todayApt.treatmentCostToday = Math.max(0, sanitizeNumber(todayApt.treatmentCostToday) + diff);
 
       await syncClinicData(clinic.id);
+      const docObj = cData.doctors.find(d => d.id === doctorId);
+      return {
+        clinic,
+        patient: p,
+        statusKey,
+        newCost,
+        paidNow,
+        note,
+        doctorName: docObj ? docObj.name : clinic.doctor
+      };
+    }
+
+    async function saveToothTreatment(e, patientId, toothNum) {
+      e.preventDefault();
+      await persistToothTreatmentData(patientId, toothNum);
       closeModal();
       showToast(`تم حفظ علاج السن #${toothNum}`, 'success');
+      render();
+    }
+
+    async function saveAndSendToothToPrintQueue(patientId, toothNum) {
+      const result = await persistToothTreatmentData(patientId, toothNum);
+      if (!result) return;
+      const { clinic, patient, statusKey, newCost, paidNow, note, doctorName } = result;
+
+      await enqueuePrintJob(clinic.id, {
+        type: 'treatment',
+        typeLabel: 'وصل علاج',
+        patientId: patient.id,
+        patientName: patient.name,
+        patientPhone: patient.phone || '',
+        doctorName,
+        toothNum: String(toothNum),
+        treatmentStatus: statusKey,
+        treatmentLabel: TOOTH_STATUSES[statusKey]?.label || statusKey,
+        treatmentNote: note,
+        cost: newCost,
+        paidNow,
+        totalCost: sanitizeNumber(patient.totalCost),
+        totalPaid: sanitizeNumber(patient.paid),
+        remaining: Math.max(0, sanitizeNumber(patient.totalCost) - sanitizeNumber(patient.paid)),
+        date: todayISO(),
+        time: new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' })
+      });
+
+      closeModal();
+      showToast(`تم حفظ علاج السن #${toothNum} وإرساله للطباعة عند السكرتير ✅`, 'success');
       render();
     }
 
@@ -2506,10 +2878,11 @@
       e.preventDefault();
       const clinic = getActiveClinicMeta();
       clinic.name = document.getElementById('set-clinic-name').value.trim();
+      clinic.whatsappPhone = sanitizePhone(document.getElementById('set-whatsapp-phone').value);
       clinic.secretaryEmail = document.getElementById('set-sec-email').value.trim().toLowerCase();
       clinic.secretaryPassword = document.getElementById('set-sec-pass').value.trim();
       await syncClinicMeta(clinic);
-      showToast('تم حفظ الإعدادات بنجاح', 'success');
+      showToast('تم حفظ الإعدادات ورقم الواتساب سحابياً بنجاح', 'success');
       render();
     }
 
@@ -2544,13 +2917,18 @@
       if (!p) return;
       const rem = Math.max(0, sanitizeNumber(p.totalCost) - sanitizeNumber(p.paid));
       const phone = sanitizePhone(p.phone).replace(/^0/, '964');
-      const text = `🧾 *وصل حساب — ${clinic.name}*\nالمراجع: ${p.name}\nالكلفة الكلية: ${formatIQDPlain(p.totalCost)}\nالواصل: ${formatIQDPlain(p.paid)}\nالمتبقي: ${formatIQDPlain(rem)}\nشكراً لثقتكم بنا 🦷`;
+      const waPhone = getClinicWhatsAppPhone(clinic);
+      const signature = waPhone ? `\n📞 للتواصل (واتساب العيادة): ${waPhone}` : '';
+      const text = `🧾 *وصل حساب — ${clinic.name}*\nالمراجع: ${p.name}\nالكلفة الكلية: ${formatIQDPlain(p.totalCost)}\nالواصل: ${formatIQDPlain(p.paid)}\nالمتبقي: ${formatIQDPlain(rem)}\nشكراً لثقتكم بنا 🦷${signature}`;
       window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, '_blank');
     }
 
     function sendWhatsAppReminder(phone, name, date, time, clinicName) {
       const clean = sanitizePhone(phone).replace(/^0/, '964');
-      const msg = `مرحباً ${name} 🌷\nتذكير بموعدكم في *${clinicName}*\n📅 التاريخ: ${date}\n⏰ الوقت: ${time}\nنتمنى لكم دوام الصحة 🦷`;
+      const clinic = getActiveClinicMeta();
+      const waPhone = getClinicWhatsAppPhone(clinic);
+      const signature = waPhone ? `\n📞 للتواصل أو تعديل الموعد (واتساب العيادة): ${waPhone}` : '';
+      const msg = `مرحباً ${name} 🌷\nتذكير بموعدكم في *${clinicName}*\n📅 التاريخ: ${date}\n⏰ الوقت: ${time}\nنتمنى لكم دوام الصحة 🦷${signature}`;
       window.open(`https://wa.me/${clean}?text=${encodeURIComponent(msg)}`, '_blank');
     }
 
@@ -2726,12 +3104,14 @@
       const today = todayISO();
       const email = document.getElementById('adm-email').value.trim().toLowerCase();
       const pass = document.getElementById('adm-pass').value;
+      const phone = sanitizePhone(document.getElementById('adm-phone').value);
       const cid = 'clinic_' + Date.now();
       const newMeta = {
         id: cid,
         name: document.getElementById('adm-name').value.trim(),
         doctor: document.getElementById('adm-doc').value.trim(),
-        phone: sanitizePhone(document.getElementById('adm-phone').value),
+        phone,
+        whatsappPhone: phone,
         governorate: 'العراق',
         email, password: pass,
         secretaryEmail: 'sec.' + email,
