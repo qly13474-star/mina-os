@@ -221,15 +221,6 @@
       scaling:    { label: 'تنظيف (Scaling)', color: '#06B6D4', stroke: '#0E7490' }
     };
 
-    const DENTAL_DRUGS = [
-      { name: 'Amoxicillin / Clavulanate 1g Tab', dose: 'حبة كل 12 ساعة بعد الأكل لمدة 5 أيام' },
-      { name: 'Metronidazole 500mg Tab', dose: 'حبة كل 8 ساعات بعد الأكل لمدة 5 أيام' },
-      { name: 'Ibuprofen 400mg Tab', dose: 'حبة عند الألم بعد الأكل (أقصى حد 3 يومياً)' },
-      { name: 'Mefenamic Acid 500mg Cap', dose: 'كبسولة كل 8 ساعات بعد الأكل عند الألم' },
-      { name: 'Chlorhexidine Mouthwash 0.12%', dose: 'مضمضة مرتين يومياً لمدة دقيقة بعد التفريش' },
-      { name: 'Paracetamol 500mg Tab', dose: 'حبتين عند الألم أو الحرارة كل 6-8 ساعات' }
-    ];
-
     const EXPENSE_CATEGORIES = ['مواد أسنان', 'إيجار', 'كهرباء', 'رواتب', 'مختبر', 'أخرى'];
 
     const QUEUE_STATUSES = {
@@ -405,11 +396,14 @@
       session: null,
       authMode: 'login',
       doctorTab: 'dashboard',
+      patientSubTab: 'chart',
       secretaryTab: 'booking',
       galleryFilter: 'xray',
       doctorFilterId: 'all',
       selectedPatientId: null,
       doctorPatientFilter: '',
+      installmentsSearch: '',
+      fillingsSearch: '',
       mobileMenuOpen: false,
       patientSearch: '',
       patientPageLimit: 40,
@@ -445,7 +439,23 @@
         appointments: toArray(d.appointments),
         expenses: toArray(d.expenses),
         labs: toArray(d.labs),
-        inventory: toArray(d.inventory)
+        inventory: toArray(d.inventory),
+        installmentPlans: toArray(d.installmentPlans).map(pl => ({
+          ...pl,
+          totalAgreed: sanitizeNumber(pl.totalAgreed, 0),
+          payments: toArray(pl.payments).map(pay => ({
+            ...pay,
+            amount: sanitizeNumber(pay.amount, 0)
+          }))
+        })),
+        fillingCases: toArray(d.fillingCases).map(fc => ({
+          ...fc,
+          totalCost: sanitizeNumber(fc.totalCost, 0),
+          sessions: toArray(fc.sessions).map(sess => ({
+            ...sess,
+            amountPaid: sanitizeNumber(sess.amountPaid, 0)
+          }))
+        }))
       };
     }
 
@@ -456,7 +466,9 @@
         appointments: [],
         expenses: [],
         labs: [],
-        inventory: []
+        inventory: [],
+        installmentPlans: [],
+        fillingCases: []
       });
     }
 
@@ -636,7 +648,7 @@
       const map = state.printQueueMap[clinicId] || {};
       return Object.values(map)
         .filter(j => j && j.status === 'pending' && !state.printingJobIds.has(j.id))
-        .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     }
 
     async function enqueuePrintJob(clinicId, jobPayload) {
@@ -736,6 +748,44 @@
       state.printingJobIds.delete(jobId);
     }
 
+    async function dismissSecretaryPrintJob(jobId) {
+      try {
+        if (state.session?.role !== 'secretary') return;
+        const clinic = getActiveClinicMeta();
+        if (!clinic || !assertClinicAccess(clinic.id)) return;
+
+        if (state.printQueueMap[clinic.id] && state.printQueueMap[clinic.id][jobId]) {
+          delete state.printQueueMap[clinic.id][jobId];
+        }
+        state.printingJobIds.delete(jobId);
+        delete state.seenPrintJobIds[jobId];
+        if (state.activePrintModalJobId === jobId) {
+          state.activePrintModalJobId = null;
+          closeModal();
+        }
+        saveLocalCache();
+
+        if (rtdb) {
+          try {
+            await rtdb.ref(`${DB_ROOT}/printQueue/${clinic.id}/${jobId}`).remove();
+          } catch (err) {
+            console.error('RTDB printQueue remove error:', err);
+          }
+        }
+
+        showToast('تم تخطي وحذف طلب الطباعة من الطابور 🗑️', 'info');
+        render();
+
+        const remainingPending = getPendingPrintJobs(clinic.id);
+        if (remainingPending.length > 0) {
+          setTimeout(() => checkAndShowPendingPrintJob(clinic.id), 180);
+        }
+      } catch (err) {
+        console.error('dismissSecretaryPrintJob error:', err);
+        showToast('تعذر حذف طلب الطباعة', 'error');
+      }
+    }
+
     function checkAndShowPendingPrintJob(clinicId) {
       if (state.session?.role !== 'secretary' || state.session?.clinicId !== clinicId) return;
       const clinic = getActiveClinicMeta();
@@ -767,8 +817,11 @@
 
       if (hasBrandNewJob) {
         playNotificationChime();
-        const newest = pendingJobs[pendingJobs.length - 1];
+        const newest = pendingJobs[0];
         showToast(`🖨️ طلب طباعة جديد من الطبيب: ${newest.typeLabel} — ${newest.patientName}`, 'info');
+        state.activePrintModalJobId = newest.id;
+        openSecretaryPrintJobModal(newest);
+        return;
       }
 
       const activeStillPending = pendingJobs.some(j => j.id === state.activePrintModalJobId);
@@ -1225,35 +1278,84 @@
       const apts = cData.appointments.filter(a => a.date === today && (doctorFilterId === 'all' || a.doctorId === doctorFilterId));
       const doctorById = new Map(cData.doctors.map(d => [d.id, d]));
       const patientById = new Map(cData.patients.map(p => [p.id, p]));
+
+      // Pre-aggregate actual payments recorded TODAY per patient (filtered by doctor if active)
+      // so a patient with multiple appointments today is NEVER double-counted.
+      const patientTodaySummary = new Map();
+      cData.patients.forEach(pat => {
+        let consultPaidInLedger = 0;
+        let fillingsInstallmentsPaid = 0;
+        let firstDoctorId = '';
+        (pat.payments || []).forEach(pay => {
+          if (!pay || pay.date !== today) return;
+          if (doctorFilterId !== 'all' && pay.doctorId && pay.doctorId !== doctorFilterId) return;
+          const amt = sanitizeNumber(pay.amount);
+          if (amt <= 0) return;
+          if (!firstDoctorId && pay.doctorId) firstDoctorId = pay.doctorId;
+          if (pay.type === 'consultation') {
+            consultPaidInLedger += amt;
+          } else {
+            fillingsInstallmentsPaid += amt;
+          }
+        });
+        patientTodaySummary.set(pat.id, {
+          consultPaidInLedger,
+          fillingsInstallmentsPaid,
+          firstDoctorId
+        });
+      });
+
+      // Track total consultation marked paid across today's appointments per patient
+      const aptConsultPaidByPatient = new Map();
+      apts.forEach(a => {
+        if (a.consultationPaid) {
+          aptConsultPaidByPatient.set(a.patientId, (aptConsultPaidByPatient.get(a.patientId) || 0) + sanitizeNumber(a.consultationFee));
+        }
+      });
+
       let totalBilledToday = 0;
       let totalCashToday = 0;
+      let totalRemainingToday = 0;
       let waitingCount = 0;
       let completedCount = 0;
+      const countedPatientIds = new Set();
 
       const rows = apts.map(a => {
         const docObj = doctorById.get(a.doctorId);
         const pat = patientById.get(a.patientId);
         const consultFee = sanitizeNumber(a.consultationFee);
         const treatCost = sanitizeNumber(a.treatmentCostToday);
-        const billed = consultFee + treatCost;
+        const isFirstForPatient = !countedPatientIds.has(a.patientId);
+        if (a.patientId) countedPatientIds.add(a.patientId);
 
-        const paidToday = pat
-          ? pat.payments.filter(p => p.date === today).reduce((s, x) => s + sanitizeNumber(x.amount), 0)
-          : (a.consultationPaid ? consultFee : 0);
+        const summary = pat ? patientTodaySummary.get(pat.id) : null;
+        // Actual fillings/installments/treatment payments recorded TODAY (attributed once per patient)
+        const fillingsInstallmentsToday = isFirstForPatient && summary ? summary.fillingsInstallmentsPaid : 0;
 
+        const aptConsultPaid = a.consultationPaid ? consultFee : 0;
+        const extraConsultLedger = isFirstForPatient && summary
+          ? Math.max(0, summary.consultPaidInLedger - (aptConsultPaidByPatient.get(a.patientId) || 0))
+          : 0;
+
+        const paidToday = aptConsultPaid + extraConsultLedger + fillingsInstallmentsToday;
+        const billed = consultFee + Math.max(treatCost, fillingsInstallmentsToday);
         const remainingToday = Math.max(0, billed - paidToday);
+
         totalBilledToday += billed;
         totalCashToday += paidToday;
+        totalRemainingToday += remainingToday;
         if (a.status === 'waiting') waitingCount++;
         else if (a.status === 'completed') completedCount++;
 
         return {
           apt: a,
+          patientId: a.patientId,
           patientName: a.patientName,
           time: a.time,
           doctorName: docObj ? docObj.name : clinicMeta.doctor,
           consultFee,
           treatCost,
+          fillingsInstallmentsToday,
           paidToday,
           remainingToday,
           status: a.status,
@@ -1261,15 +1363,46 @@
         };
       });
 
+      // Include direct installment / filling payments recorded TODAY for patients without an appointment today
+      const cashboxRows = [...rows];
+      cData.patients.forEach(pat => {
+        if (countedPatientIds.has(pat.id)) return;
+        const summary = patientTodaySummary.get(pat.id);
+        if (!summary) return;
+        const paidToday = summary.consultPaidInLedger + summary.fillingsInstallmentsPaid;
+        if (paidToday <= 0) return;
+
+        const docObj = doctorById.get(summary.firstDoctorId);
+        totalBilledToday += paidToday;
+        totalCashToday += paidToday;
+
+        cashboxRows.push({
+          apt: null,
+          isDirectPaymentRow: true,
+          patientId: pat.id,
+          patientName: pat.name,
+          time: 'دفعة مباشرة',
+          doctorName: docObj ? docObj.name : clinicMeta.doctor,
+          consultFee: summary.consultPaidInLedger,
+          treatCost: 0,
+          fillingsInstallmentsToday: summary.fillingsInstallmentsPaid,
+          paidToday,
+          remainingToday: 0,
+          status: 'completed',
+          hasAlerts: (pat.alerts || []).length > 0
+        });
+      });
+
       return {
         today,
         rows,
+        cashboxRows,
         totalCount: rows.length,
         waitingCount,
         completedCount,
         totalBilledToday,
         totalCashToday,
-        totalRemainingToday: Math.max(0, totalBilledToday - totalCashToday)
+        totalRemainingToday
       };
     }
 
@@ -1337,7 +1470,7 @@
             <div style="display:flex; justify-content:space-between;"><span>المتبقي (آجل):</span><strong>${formatIQDPlain(stats.totalRemainingToday)}</strong></div>
           </div>
           <div style="font-size:11px;">
-            ${stats.rows.map(r => `<div style="display:flex; justify-content:space-between; margin-bottom:4px;"><span>${escapeHTML(r.patientName)}</span><strong>${formatIQDPlain(r.paidToday)}</strong></div>`).join('')}
+            ${(stats.cashboxRows || stats.rows).map(r => `<div style="display:flex; justify-content:space-between; margin-bottom:4px;"><span>${escapeHTML(r.patientName)}</span><strong>${formatIQDPlain(r.paidToday)}</strong></div>`).join('')}
           </div>
           <div style="text-align:center; font-size:10px; margin-top:10px; border-top:1px dashed #000; padding-top:6px;">مِينا OS — ${COMPANY_NAME}</div>
         </div>
@@ -1347,12 +1480,18 @@
 
     function buildThermalPrintJobHTML(clinic, job) {
       const waPhone = getClinicWhatsAppPhone(clinic);
+      const docTitle =
+        job.type === 'prescription' ? 'وصفة طبية (Rx)' :
+        job.type === 'installment' ? 'وصل دفعة قسط' :
+        job.type === 'filling' ? 'وصل جلسة حشوة' :
+        'وصل علاج أسنان';
+
       const headerHTML = `
         <div style="text-align:center; border-bottom:1px dashed #000; padding-bottom:8px; margin-bottom:8px;">
           <div style="font-weight:bold; font-size:15px;">${escapeHTML(clinic.name)}</div>
           <div style="font-size:11px;">${escapeHTML(job.doctorName || clinic.doctor)}</div>
           ${waPhone ? `<div style="font-size:11px; margin-top:2px;">واتساب العيادة: <span dir="ltr">${escapeHTML(waPhone)}</span></div>` : ''}
-          <div style="font-size:12px; font-weight:bold; margin-top:5px;">${job.type === 'prescription' ? 'وصفة طبية (Rx)' : 'وصل علاج أسنان'}</div>
+          <div style="font-size:12px; font-weight:bold; margin-top:5px;">${docTitle}</div>
           <div style="font-size:10px; margin-top:2px;">التاريخ: ${escapeHTML(job.date || todayISO())}${job.time ? ` • ${escapeHTML(job.time)}` : ''}</div>
         </div>
         <div style="margin-bottom:8px; line-height:1.65; font-size:12px;">
@@ -1378,8 +1517,43 @@
             `).join('')}
           </div>
           <div style="text-align:center; font-size:10px; margin-top:10px; line-height:1.6;">
-            <div>نتمنى لكم الشفاء العاجل 🦷</div>
+            <div>يُصرف الدواء من الصيدلية مباشرة • نتمنى لكم الشفاء العاجل 🦷</div>
             ${waPhone ? `<div>للاستفسار واتساب: <span dir="ltr">${escapeHTML(waPhone)}</span></div>` : ''}
+          </div>
+        `;
+      } else if (job.type === 'installment') {
+        bodyHTML = `
+          <div style="border-top:1px dashed #000; border-bottom:1px dashed #000; padding:8px 0; line-height:1.8; font-size:12px;">
+            <div style="display:flex; justify-content:space-between;"><span>نوع العمل / القسط:</span><strong>${escapeHTML(job.workType || '-')}</strong></div>
+            ${job.paymentNote ? `<div style="font-size:11px; margin-top:4px; border-top:1px dotted #94A3B8; padding-top:4px;"><strong>ملاحظة:</strong> ${escapeHTML(job.paymentNote)}</div>` : ''}
+          </div>
+          <div style="border-bottom:1px dashed #000; padding:8px 0; line-height:1.8; font-size:12px;">
+            <div style="display:flex; justify-content:space-between;"><span>المبلغ الكلي المتفق عليه:</span><strong>${formatIQDPlain(job.totalAgreed)}</strong></div>
+            ${sanitizeNumber(job.paidNow) > 0 ? `<div style="display:flex; justify-content:space-between;"><span>دفعة القسط المستلمة:</span><strong>${formatIQDPlain(job.paidNow)}</strong></div>` : ''}
+            <div style="display:flex; justify-content:space-between;"><span>إجمالي الواصل للقسط:</span><strong>${formatIQDPlain(job.totalPaid)}</strong></div>
+            <div style="display:flex; justify-content:space-between;"><span>المتبقي من القسط:</span><strong>${formatIQDPlain(job.remaining)}</strong></div>
+          </div>
+          <div style="text-align:center; font-size:10px; margin-top:10px; line-height:1.6;">
+            <div>شكراً لثقتكم بنا • نظام مِينا OS</div>
+            ${waPhone ? `<div>للتواصل واتساب: <span dir="ltr">${escapeHTML(waPhone)}</span></div>` : ''}
+          </div>
+        `;
+      } else if (job.type === 'filling') {
+        bodyHTML = `
+          <div style="border-top:1px dashed #000; border-bottom:1px dashed #000; padding:8px 0; line-height:1.8; font-size:12px;">
+            <div style="display:flex; justify-content:space-between;"><span>السن / نوع الحشوة:</span><strong>${escapeHTML(job.toothOrType || '-')}</strong></div>
+            ${job.sessionDate ? `<div style="display:flex; justify-content:space-between;"><span>تاريخ الجلسة:</span><strong>${escapeHTML(job.sessionDate)}</strong></div>` : ''}
+            ${job.sessionNote ? `<div style="font-size:11px; margin-top:4px; border-top:1px dotted #94A3B8; padding-top:4px;"><strong>ملاحظة الطبيب:</strong> ${escapeHTML(job.sessionNote)}</div>` : ''}
+          </div>
+          <div style="border-bottom:1px dashed #000; padding:8px 0; line-height:1.8; font-size:12px;">
+            <div style="display:flex; justify-content:space-between;"><span>كلفة الحشوة الكلية:</span><strong>${formatIQDPlain(job.totalCost)}</strong></div>
+            ${sanitizeNumber(job.paidNow) > 0 ? `<div style="display:flex; justify-content:space-between;"><span>الدفعة المستلمة في الجلسة:</span><strong>${formatIQDPlain(job.paidNow)}</strong></div>` : ''}
+            <div style="display:flex; justify-content:space-between;"><span>إجمالي الواصل للحشوة:</span><strong>${formatIQDPlain(job.totalPaid)}</strong></div>
+            <div style="display:flex; justify-content:space-between;"><span>المتبقي من الحشوة:</span><strong>${formatIQDPlain(job.remaining)}</strong></div>
+          </div>
+          <div style="text-align:center; font-size:10px; margin-top:10px; line-height:1.6;">
+            <div>شكراً لثقتكم بنا • نظام مِينا OS</div>
+            ${waPhone ? `<div>للتواصل واتساب: <span dir="ltr">${escapeHTML(waPhone)}</span></div>` : ''}
           </div>
         `;
       } else {
@@ -1411,6 +1585,11 @@
       if (!clinic || !job) return;
       const pendingCount = getPendingPrintJobs(clinic.id).length;
       const thermalHTML = buildThermalPrintJobHTML(clinic, job);
+      const badgeCls =
+        job.type === 'prescription' ? 'bg-teal-100 text-teal-800' :
+        job.type === 'installment' ? 'bg-indigo-100 text-indigo-800' :
+        job.type === 'filling' ? 'bg-sky-100 text-sky-800' :
+        'bg-amber-100 text-amber-800';
 
       openModal(`
         <div class="p-5 sm:p-6 space-y-4">
@@ -1422,8 +1601,8 @@
               <div>
                 <h3 class="font-bold text-slate-900 text-sm sm:text-base">طلب طباعة حرارية من الطبيب</h3>
                 <div class="flex items-center gap-2 mt-0.5">
-                  <span class="px-2 py-0.5 rounded-md text-[11px] font-bold ${job.type === 'prescription' ? 'bg-teal-100 text-teal-800' : 'bg-amber-100 text-amber-800'}">${escapeHTML(job.typeLabel || (job.type === 'prescription' ? 'وصفة طبية' : 'وصل علاج'))}</span>
-                  ${pendingCount > 1 ? `<span class="text-[11px] font-bold text-slate-500">في الانتظار: ${pendingCount}</span>` : ''}
+                  <span class="px-2 py-0.5 rounded-md text-[11px] font-bold ${badgeCls}">${escapeHTML(job.typeLabel || (job.type === 'prescription' ? 'وصفة طبية' : 'وصل علاج'))}</span>
+                  ${pendingCount > 1 ? `<span class="text-[11px] font-bold text-slate-500">في الانتظار: ${pendingCount} (الأحدث أولاً)</span>` : ''}
                 </div>
               </div>
             </div>
@@ -1436,10 +1615,16 @@
             </div>
           </div>
 
-          <button id="sec-print-now-btn" type="button" onclick="executeSecretaryPrintJob('${escapeAttr(job.id)}')" class="w-full py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl shadow-md shadow-teal-600/20 transition flex items-center justify-center gap-2 text-sm">
-            <i class="fa-solid fa-print"></i>
-            <span>طباعة الآن</span>
-          </button>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button id="sec-print-now-btn" type="button" onclick="executeSecretaryPrintJob('${escapeAttr(job.id)}')" class="w-full py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl shadow-md shadow-teal-600/20 transition flex items-center justify-center gap-2 text-sm">
+              <i class="fa-solid fa-print"></i>
+              <span>طباعة الآن</span>
+            </button>
+            <button id="sec-dismiss-print-btn" type="button" onclick="dismissSecretaryPrintJob('${escapeAttr(job.id)}')" class="w-full py-3.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold rounded-xl transition flex items-center justify-center gap-2 text-sm">
+              <i class="fa-solid fa-trash-can"></i>
+              <span>تخطي / حذف الطلب</span>
+            </button>
+          </div>
         </div>
       `);
     }
@@ -1834,8 +2019,11 @@
       state.activePrintModalJobId = null;
       state.rxDraft = [];
       state.selectedPatientId = null;
+      state.patientSubTab = 'chart';
       state.patientSearch = '';
       state.doctorPatientFilter = '';
+      state.installmentsSearch = '';
+      state.fillingsSearch = '';
       state.doctorFilterId = 'all';
       state.lastWaitingCount = -1;
       state.patientPageLimit = 40;
@@ -2075,14 +2263,20 @@
                     <i class="fa-solid fa-print"></i>
                   </div>
                   <div>
-                    <div class="font-bold text-xs sm:text-sm">طلبات طباعة واردة من الطبيب (${pendingPrintJobs.length})</div>
+                    <div class="font-bold text-xs sm:text-sm">طلبات طباعة واردة من الطبيب (${pendingPrintJobs.length}) — الأحدث أولاً</div>
                     <div class="text-[11px] text-amber-800">${escapeHTML(pendingPrintJobs[0].typeLabel)} — ${escapeHTML(pendingPrintJobs[0].patientName)}</div>
                   </div>
                 </div>
-                <button onclick="reopenPendingPrintJob('${escapeAttr(pendingPrintJobs[0].id)}')" class="shrink-0 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl shadow-sm transition flex items-center justify-center gap-1.5">
-                  <i class="fa-solid fa-print"></i>
-                  <span>فتح للطباعة الآن</span>
-                </button>
+                <div class="flex items-center gap-2 shrink-0">
+                  <button onclick="reopenPendingPrintJob('${escapeAttr(pendingPrintJobs[0].id)}')" class="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl shadow-sm transition flex items-center justify-center gap-1.5">
+                    <i class="fa-solid fa-print"></i>
+                    <span>فتح للطباعة الآن</span>
+                  </button>
+                  <button onclick="dismissSecretaryPrintJob('${escapeAttr(pendingPrintJobs[0].id)}')" class="px-3 py-2 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1">
+                    <i class="fa-solid fa-trash-can"></i>
+                    <span>تخطي / حذف</span>
+                  </button>
+                </div>
               </div>
             ` : ''}
 
@@ -2307,13 +2501,23 @@
       const isTrial = clinic.status === 'trial';
       const stats = getTodayStats(clinic, cData, state.doctorFilterId);
       const lowStockCount = cData.inventory.filter(i => sanitizeNumber(i.qty) <= sanitizeNumber(i.minQty)).length;
+      const activeInstallmentsCount = (cData.installmentPlans || []).filter(pl => {
+        const paid = (pl.payments || []).reduce((s, x) => s + sanitizeNumber(x.amount), 0);
+        return Math.max(0, sanitizeNumber(pl.totalAgreed) - paid) > 0;
+      }).length;
+      const activeFillingsCount = (cData.fillingCases || []).filter(fc => {
+        const paid = (fc.sessions || []).reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
+        return Math.max(0, sanitizeNumber(fc.totalCost) - paid) > 0;
+      }).length;
 
       const navItems = [
         { id: 'dashboard', label: 'الانتظار المباشر', icon: 'fa-house-medical', badge: stats.waitingCount },
         { id: 'patients', label: 'العيادة ومخطط الأسنان', icon: 'fa-tooth' },
+        { id: 'installments', label: 'الأقساط', icon: 'fa-file-invoice-dollar', badge: activeInstallmentsCount, badgeColor: 'bg-indigo-500' },
+        { id: 'fillings', label: 'الحشوات', icon: 'fa-fill-drip', badge: activeFillingsCount, badgeColor: 'bg-sky-500' },
         { id: 'rx', label: 'الوصفة الطبية (Rx)', icon: 'fa-prescription' },
         { id: 'cashbox', label: 'الصندوق اليومي واليومية', icon: 'fa-cash-register' },
-        { id: 'financials', label: 'الأقساط والمصاريف والربح', icon: 'fa-chart-pie' },
+        { id: 'financials', label: 'المالية والمصاريف والربح', icon: 'fa-chart-pie' },
         { id: 'clinic_ops', label: 'المختبرات والمخزن والأطباء', icon: 'fa-boxes-stacked', badge: lowStockCount, badgeColor: 'bg-rose-500' },
         { id: 'settings', label: 'الإعدادات والنسخ', icon: 'fa-gear' }
       ];
@@ -2321,6 +2525,8 @@
       let content = '';
       if (state.doctorTab === 'dashboard') content = renderDoctorDashboard(clinic, cData, stats);
       else if (state.doctorTab === 'patients') content = renderDoctorPatientsAndChart(clinic, cData);
+      else if (state.doctorTab === 'installments') content = renderDoctorInstallmentsTab(clinic, cData);
+      else if (state.doctorTab === 'fillings') content = renderDoctorFillingsTab(clinic, cData);
       else if (state.doctorTab === 'rx') content = renderDoctorPrescriptionTab(clinic, cData);
       else if (state.doctorTab === 'cashbox') content = renderDailyCashboxTab(clinic, cData, stats);
       else if (state.doctorTab === 'financials') content = renderDoctorFinancialsTab(clinic, cData);
@@ -2526,6 +2732,9 @@
           </button>`;
       }
 
+      const patientInstallments = (cData.installmentPlans || []).filter(pl => pl.patientId === p.id);
+      const patientFillings = (cData.fillingCases || []).filter(fc => fc.patientId === p.id);
+
       return `
         <div class="space-y-4">
           <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -2537,6 +2746,8 @@
             </div>
             <div class="flex flex-wrap gap-2">
               <button onclick="openEditAlertsModal('${escapeAttr(p.id)}')" class="px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-xl">⚠️ التنبيهات الطبية</button>
+              <button onclick="state.patientSubTab='installments'; render();" class="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold rounded-xl">💳 الأقساط (${patientInstallments.length})</button>
+              <button onclick="state.patientSubTab='fillings'; render();" class="px-3 py-2 bg-sky-50 hover:bg-sky-100 text-sky-700 text-xs font-bold rounded-xl">🪥 الحشوات (${patientFillings.length})</button>
               <button onclick="state.doctorTab='rx'; render();" class="px-3 py-2 bg-teal-50 hover:bg-teal-100 text-teal-800 text-xs font-bold rounded-xl">💊 كتابة وصفة (Rx)</button>
               <button onclick="openAddPaymentModal('${escapeAttr(p.id)}')" class="px-3 py-2 bg-teal-600 text-white text-xs font-bold rounded-xl">💵 دفعة</button>
             </div>
@@ -2561,57 +2772,325 @@
             <div><span class="text-slate-500 block">المتبقي</span><strong class="${rem > 0 ? 'text-rose-600' : 'text-emerald-600'}">${formatIQD(rem)}</strong></div>
           </div>
 
-          <div class="flex flex-wrap gap-1.5">
-            ${Object.entries(TOOTH_STATUSES).map(([_, v]) => `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-slate-200 bg-white"><span class="w-2.5 h-2.5 rounded-full border" style="background:${v.color}; border-color:${v.stroke}"></span>${v.label}</span>`).join('')}
+          <div class="bg-white p-1.5 rounded-2xl border border-slate-200 grid grid-cols-3 gap-1.5">
+            <button onclick="state.patientSubTab='chart'; render();" class="py-2.5 px-2 rounded-xl text-xs sm:text-sm font-bold transition flex items-center justify-center gap-1.5 ${state.patientSubTab === 'chart' ? 'bg-teal-600 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-50'}">
+              <i class="fa-solid fa-tooth"></i>
+              <span>مخطط الأسنان</span>
+            </button>
+            <button onclick="state.patientSubTab='installments'; render();" class="py-2.5 px-2 rounded-xl text-xs sm:text-sm font-bold transition flex items-center justify-center gap-1.5 ${state.patientSubTab === 'installments' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-50'}">
+              <i class="fa-solid fa-file-invoice-dollar"></i>
+              <span>الأقساط</span>
+              <span class="px-1.5 py-0.5 rounded-full text-[10px] font-num ${state.patientSubTab === 'installments' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'}">${patientInstallments.length}</span>
+            </button>
+            <button onclick="state.patientSubTab='fillings'; render();" class="py-2.5 px-2 rounded-xl text-xs sm:text-sm font-bold transition flex items-center justify-center gap-1.5 ${state.patientSubTab === 'fillings' ? 'bg-sky-600 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-50'}">
+              <i class="fa-solid fa-fill-drip"></i>
+              <span>الحشوات</span>
+              <span class="px-1.5 py-0.5 rounded-full text-[10px] font-num ${state.patientSubTab === 'fillings' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'}">${patientFillings.length}</span>
+            </button>
           </div>
 
-          <div class="bg-white p-4 sm:p-6 rounded-2xl border border-slate-200 shadow-sm overflow-x-auto">
-            <div class="min-w-[620px] space-y-6">
-              <div>
-                <div class="text-center text-xs font-bold text-slate-400 mb-2">الفك العلوي (Upper Arch - FDI)</div>
-                <div class="flex justify-center gap-1" dir="ltr">
-                  <div class="flex gap-1 pr-3 border-r-2 border-dashed border-slate-200">${upperRight.map(n => toothSVG(n, true)).join('')}</div>
-                  <div class="flex gap-1 pl-3">${upperLeft.map(n => toothSVG(n, true)).join('')}</div>
+          ${state.patientSubTab === 'installments' ? `
+            <div class="space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200">
+                <div>
+                  <h3 class="font-bold text-slate-900 text-sm sm:text-base">أقساط المريض — ${escapeHTML(p.name)}</h3>
+                  <p class="text-xs text-slate-500">خطط الأقساط (تقويم، زراعة، تغليف، إلخ) وسجل الدفعات المستلمة</p>
                 </div>
+                <button onclick="openAddInstallmentPlanModal('${escapeAttr(p.id)}')" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-sm transition flex items-center gap-1.5">
+                  <i class="fa-solid fa-plus"></i>
+                  <span>إضافة خطة قسط</span>
+                </button>
               </div>
-              <div class="border-t border-slate-100"></div>
-              <div>
-                <div class="flex justify-center gap-1" dir="ltr">
-                  <div class="flex gap-1 pr-3 border-r-2 border-dashed border-slate-200">${lowerRight.map(n => toothSVG(n, false)).join('')}</div>
-                  <div class="flex gap-1 pl-3">${lowerLeft.map(n => toothSVG(n, false)).join('')}</div>
-                </div>
-                <div class="text-center text-xs font-bold text-slate-400 mt-2">الفك السفلي (Lower Arch - FDI)</div>
-              </div>
+              ${renderInstallmentPlanCards(patientInstallments, cData)}
             </div>
-          </div>
+          ` : state.patientSubTab === 'fillings' ? `
+            <div class="space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200">
+                <div>
+                  <h3 class="font-bold text-slate-900 text-sm sm:text-base">حشوات وجلسات المريض — ${escapeHTML(p.name)}</h3>
+                  <p class="text-xs text-slate-500">متابعة الحشوات التي تتم على شكل جلسات ودفعات متتالية</p>
+                </div>
+                <button onclick="openAddFillingCaseModal('${escapeAttr(p.id)}')" class="px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold rounded-xl shadow-sm transition flex items-center gap-1.5">
+                  <i class="fa-solid fa-plus"></i>
+                  <span>إضافة حشوة جديدة</span>
+                </button>
+              </div>
+              ${renderFillingCaseCards(patientFillings, cData)}
+            </div>
+          ` : `
+            <div class="flex flex-wrap gap-1.5">
+              ${Object.entries(TOOTH_STATUSES).map(([_, v]) => `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-slate-200 bg-white"><span class="w-2.5 h-2.5 rounded-full border" style="background:${v.color}; border-color:${v.stroke}"></span>${v.label}</span>`).join('')}
+            </div>
 
-          <div class="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div class="flex gap-1.5">
-                <button onclick="state.galleryFilter='xray'; render();" class="px-3.5 py-1.5 rounded-xl text-xs font-bold ${state.galleryFilter === 'xray' ? 'bg-teal-600 text-white' : 'bg-slate-100 text-slate-600'}">📷 صور الأشعة (X-Ray)</button>
-                <button onclick="state.galleryFilter='before_after'; render();" class="px-3.5 py-1.5 rounded-xl text-xs font-bold ${state.galleryFilter === 'before_after' ? 'bg-teal-600 text-white' : 'bg-slate-100 text-slate-600'}">✨ صور قبل وبعد العلاج</button>
-              </div>
-              <label class="px-3.5 py-2 bg-slate-900 text-white text-xs font-bold rounded-xl cursor-pointer hover:bg-slate-800">
-                <i class="fa-solid fa-upload ml-1"></i> رفع صورة (${state.galleryFilter === 'xray' ? 'أشعة' : 'قبل/بعد'})
-                <input type="file" accept="image/*" class="hidden" onchange="handleGalleryUpload(this, '${escapeAttr(p.id)}')" />
-              </label>
-            </div>
-            ${(p.gallery || []).filter(g => g.type === state.galleryFilter && isSafeImageDataURL(g.data)).length === 0 ? `
-              <div class="py-8 text-center text-slate-400 text-xs">لا توجد صور مرفوعة في هذا القسم بعد.</div>
-            ` : `
-              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                ${(p.gallery || []).filter(g => g.type === state.galleryFilter && isSafeImageDataURL(g.data)).map(g => `
-                  <div class="border border-slate-200 rounded-2xl overflow-hidden bg-slate-50">
-                    <img src="${g.data}" class="w-full h-48 object-cover bg-slate-900" alt="Dental" loading="lazy" />
-                    <div class="p-3 flex items-center justify-between text-xs">
-                      <span class="font-bold text-slate-700">${escapeHTML(g.label)} (${escapeHTML(g.date)})</span>
-                      <button onclick="deleteGalleryItem('${escapeAttr(p.id)}', '${escapeAttr(g.id)}')" class="text-rose-600 font-bold">حذف</button>
-                    </div>
+            <div class="bg-white p-4 sm:p-6 rounded-2xl border border-slate-200 shadow-sm overflow-x-auto">
+              <div class="min-w-[620px] space-y-6">
+                <div>
+                  <div class="text-center text-xs font-bold text-slate-400 mb-2">الفك العلوي (Upper Arch - FDI)</div>
+                  <div class="flex justify-center gap-1" dir="ltr">
+                    <div class="flex gap-1 pr-3 border-r-2 border-dashed border-slate-200">${upperRight.map(n => toothSVG(n, true)).join('')}</div>
+                    <div class="flex gap-1 pl-3">${upperLeft.map(n => toothSVG(n, true)).join('')}</div>
                   </div>
-                `).join('')}
+                </div>
+                <div class="border-t border-slate-100"></div>
+                <div>
+                  <div class="flex justify-center gap-1" dir="ltr">
+                    <div class="flex gap-1 pr-3 border-r-2 border-dashed border-slate-200">${lowerRight.map(n => toothSVG(n, false)).join('')}</div>
+                    <div class="flex gap-1 pl-3">${lowerLeft.map(n => toothSVG(n, false)).join('')}</div>
+                  </div>
+                  <div class="text-center text-xs font-bold text-slate-400 mt-2">الفك السفلي (Lower Arch - FDI)</div>
+                </div>
               </div>
-            `}
+            </div>
+
+            <div class="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="flex gap-1.5">
+                  <button onclick="state.galleryFilter='xray'; render();" class="px-3.5 py-1.5 rounded-xl text-xs font-bold ${state.galleryFilter === 'xray' ? 'bg-teal-600 text-white' : 'bg-slate-100 text-slate-600'}">📷 صور الأشعة (X-Ray)</button>
+                  <button onclick="state.galleryFilter='before_after'; render();" class="px-3.5 py-1.5 rounded-xl text-xs font-bold ${state.galleryFilter === 'before_after' ? 'bg-teal-600 text-white' : 'bg-slate-100 text-slate-600'}">✨ صور قبل وبعد العلاج</button>
+                </div>
+                <label class="px-3.5 py-2 bg-slate-900 text-white text-xs font-bold rounded-xl cursor-pointer hover:bg-slate-800">
+                  <i class="fa-solid fa-upload ml-1"></i> رفع صورة (${state.galleryFilter === 'xray' ? 'أشعة' : 'قبل/بعد'})
+                  <input type="file" accept="image/*" class="hidden" onchange="handleGalleryUpload(this, '${escapeAttr(p.id)}')" />
+                </label>
+              </div>
+              ${(p.gallery || []).filter(g => g.type === state.galleryFilter && isSafeImageDataURL(g.data)).length === 0 ? `
+                <div class="py-8 text-center text-slate-400 text-xs">لا توجد صور مرفوعة في هذا القسم بعد.</div>
+              ` : `
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  ${(p.gallery || []).filter(g => g.type === state.galleryFilter && isSafeImageDataURL(g.data)).map(g => `
+                    <div class="border border-slate-200 rounded-2xl overflow-hidden bg-slate-50">
+                      <img src="${g.data}" class="w-full h-48 object-cover bg-slate-900" alt="Dental" loading="lazy" />
+                      <div class="p-3 flex items-center justify-between text-xs">
+                        <span class="font-bold text-slate-700">${escapeHTML(g.label)} (${escapeHTML(g.date)})</span>
+                        <button onclick="deleteGalleryItem('${escapeAttr(p.id)}', '${escapeAttr(g.id)}')" class="text-rose-600 font-bold">حذف</button>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              `}
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    function renderInstallmentPlanCards(plans, cData) {
+      if (!plans || plans.length === 0) {
+        return `<div class="bg-white p-10 rounded-2xl border border-slate-200 text-center text-slate-400 text-sm">لا توجد خطط أقساط مسجلة حالياً. اضغط على "إضافة خطة قسط" للبدء.</div>`;
+      }
+      return `
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          ${plans.map(pl => {
+            const pays = pl.payments || [];
+            const paidTotal = pays.reduce((s, x) => s + sanitizeNumber(x.amount), 0);
+            const totalAgreed = sanitizeNumber(pl.totalAgreed);
+            const rem = Math.max(0, totalAgreed - paidTotal);
+            const pct = totalAgreed > 0 ? Math.min(100, Math.round((paidTotal / totalAgreed) * 100)) : 0;
+            return `
+              <div class="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3.5">
+                <div class="flex items-start justify-between gap-2">
+                  <div>
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <h4 class="font-bold text-slate-900 text-sm sm:text-base">${escapeHTML(pl.patientName)}</h4>
+                      <span class="px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-100">${escapeHTML(pl.workType)}</span>
+                    </div>
+                    <div class="text-[11px] text-slate-500 mt-1">تاريخ الاتفاق: <span class="font-num">${escapeHTML(pl.createdAt || '')}</span>${pl.note ? ` • ${escapeHTML(pl.note)}` : ''}</div>
+                  </div>
+                  <button onclick="deleteInstallmentPlan('${escapeAttr(pl.id)}')" title="حذف خطة القسط" class="text-slate-400 hover:text-rose-600 px-1.5 py-0.5 text-xs">✕</button>
+                </div>
+
+                <div class="grid grid-cols-3 gap-2 bg-slate-50 p-3 rounded-xl text-center text-xs">
+                  <div><span class="text-slate-500 block">الكلي المتفق عليه</span><strong class="text-slate-900">${formatIQD(totalAgreed)}</strong></div>
+                  <div><span class="text-slate-500 block">الواصل</span><strong class="text-emerald-600">${formatIQD(paidTotal)}</strong></div>
+                  <div><span class="text-slate-500 block">المتبقي</span><strong class="${rem > 0 ? 'text-rose-600' : 'text-emerald-600'}">${formatIQD(rem)}</strong></div>
+                </div>
+
+                <div class="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
+                  <div class="bg-indigo-600 h-2 rounded-full transition-all" style="width:${pct}%"></div>
+                </div>
+
+                <div class="space-y-1.5">
+                  <div class="text-xs font-bold text-slate-600 flex items-center justify-between">
+                    <span>سجل الدفعات المستلمة (${pays.length})</span>
+                    <span class="text-[11px] font-num text-indigo-600">${pct}% مكتمل</span>
+                  </div>
+                  ${pays.length === 0 ? `<div class="text-xs text-slate-400 bg-slate-50/70 rounded-xl p-3 text-center">لم تُسجّل دفعات لهذا القسط بعد.</div>` : `
+                    <div class="max-h-40 overflow-y-auto divide-y divide-slate-100 border border-slate-100 rounded-xl">
+                      ${pays.slice().reverse().map(pay => `
+                        <div class="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                          <div>
+                            <span class="font-num font-bold text-slate-700">${escapeHTML(pay.date || '')}</span>
+                            ${pay.note ? `<span class="text-slate-500 mr-1.5">• ${escapeHTML(pay.note)}</span>` : ''}
+                          </div>
+                          <strong class="text-emerald-600 shrink-0">${formatIQD(pay.amount)}</strong>
+                        </div>
+                      `).join('')}
+                    </div>
+                  `}
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-100">
+                  <button onclick="openAddInstallmentPaymentModal('${escapeAttr(pl.id)}')" class="py-2.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+                    <i class="fa-solid fa-plus-circle"></i>
+                    <span>إضافة دفعة قسط</span>
+                  </button>
+                  <button onclick="sendInstallmentToPrintQueue('${escapeAttr(pl.id)}')" class="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+                    <i class="fa-solid fa-print text-teal-400"></i>
+                    <span>إرسال وصل للسكرتير</span>
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    function renderDoctorInstallmentsTab(clinic, cData) {
+      const plans = cData.installmentPlans || [];
+      const q = (state.installmentsSearch || '').trim().toLowerCase();
+      const filtered = q
+        ? plans.filter(pl =>
+            (pl.patientName || '').toLowerCase().includes(q) ||
+            (pl.workType || '').toLowerCase().includes(q)
+          )
+        : plans;
+
+      let totalAgreedAll = 0;
+      let totalPaidAll = 0;
+      plans.forEach(pl => {
+        totalAgreedAll += sanitizeNumber(pl.totalAgreed);
+        totalPaidAll += (pl.payments || []).reduce((s, x) => s + sanitizeNumber(x.amount), 0);
+      });
+      const totalRemAll = Math.max(0, totalAgreedAll - totalPaidAll);
+
+      return `
+        <div class="space-y-5">
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">عدد خطط الأقساط</div><div class="text-2xl font-extrabold font-num mt-1">${plans.length}</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي المتفق عليه</div><div class="text-lg font-extrabold mt-1">${formatIQD(totalAgreedAll)}</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي الواصل</div><div class="text-lg font-extrabold text-emerald-600 mt-1">${formatIQD(totalPaidAll)}</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي المتبقي</div><div class="text-lg font-extrabold text-rose-600 mt-1">${formatIQD(totalRemAll)}</div></div>
           </div>
+
+          <div class="bg-white p-4 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <input id="inst-search-input" type="text" value="${escapeHTML(state.installmentsSearch)}" oninput="handleSearchInput('installmentsSearch', this.value, 'inst-search-input')" placeholder="🔍 بحث باسم المريض أو نوع القسط (تقويم، زراعة، تغليف...)" class="flex-1 min-w-[220px] px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm outline-none focus:border-indigo-500" />
+            <button onclick="openAddInstallmentPlanModal()" class="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow-sm transition flex items-center gap-1.5">
+              <i class="fa-solid fa-plus"></i>
+              <span>إضافة خطة قسط جديدة</span>
+            </button>
+          </div>
+
+          ${renderInstallmentPlanCards(filtered, cData)}
+        </div>
+      `;
+    }
+
+    function renderFillingCaseCards(cases, cData) {
+      if (!cases || cases.length === 0) {
+        return `<div class="bg-white p-10 rounded-2xl border border-slate-200 text-center text-slate-400 text-sm">لا توجد حشوات مسجلة حالياً. اضغط على "إضافة حشوة جديدة" للبدء.</div>`;
+      }
+      return `
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          ${cases.map(fc => {
+            const sessions = fc.sessions || [];
+            const paidTotal = sessions.reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
+            const totalCost = sanitizeNumber(fc.totalCost);
+            const rem = Math.max(0, totalCost - paidTotal);
+            const pct = totalCost > 0 ? Math.min(100, Math.round((paidTotal / totalCost) * 100)) : 0;
+            return `
+              <div class="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3.5">
+                <div class="flex items-start justify-between gap-2">
+                  <div>
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <h4 class="font-bold text-slate-900 text-sm sm:text-base">${escapeHTML(fc.patientName)}</h4>
+                      <span class="px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-sky-50 text-sky-700 border border-sky-100">${escapeHTML(fc.toothOrType)}</span>
+                    </div>
+                    <div class="text-[11px] text-slate-500 mt-1">تاريخ البدء: <span class="font-num">${escapeHTML(fc.createdAt || '')}</span> • عدد الجلسات: <strong class="font-num">${sessions.length}</strong></div>
+                  </div>
+                  <button onclick="deleteFillingCase('${escapeAttr(fc.id)}')" title="حذف سجل الحشوة" class="text-slate-400 hover:text-rose-600 px-1.5 py-0.5 text-xs">✕</button>
+                </div>
+
+                <div class="grid grid-cols-3 gap-2 bg-slate-50 p-3 rounded-xl text-center text-xs">
+                  <div><span class="text-slate-500 block">الكلفة الكلية</span><strong class="text-slate-900">${formatIQD(totalCost)}</strong></div>
+                  <div><span class="text-slate-500 block">الواصل</span><strong class="text-emerald-600">${formatIQD(paidTotal)}</strong></div>
+                  <div><span class="text-slate-500 block">المتبقي</span><strong class="${rem > 0 ? 'text-rose-600' : 'text-emerald-600'}">${formatIQD(rem)}</strong></div>
+                </div>
+
+                <div class="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
+                  <div class="bg-sky-600 h-2 rounded-full transition-all" style="width:${pct}%"></div>
+                </div>
+
+                <div class="space-y-1.5">
+                  <div class="text-xs font-bold text-slate-600">سجل الجلسات والدفعات (${sessions.length})</div>
+                  ${sessions.length === 0 ? `<div class="text-xs text-slate-400 bg-slate-50/70 rounded-xl p-3 text-center">لم تُسجّل جلسات لهذه الحشوة بعد.</div>` : `
+                    <div class="max-h-44 overflow-y-auto divide-y divide-slate-100 border border-slate-100 rounded-xl">
+                      ${sessions.slice().reverse().map((sess, idx) => `
+                        <div class="px-3 py-2 flex items-start justify-between gap-2 text-xs">
+                          <div class="min-w-0">
+                            <div class="font-num font-bold text-slate-700">${escapeHTML(sess.date || '')} <span class="text-[10px] text-sky-600 font-normal">(جلسة #${sessions.length - idx})</span></div>
+                            <div class="text-slate-600 mt-0.5">${escapeHTML(sess.note || 'جلسة متابعة حشوة')}</div>
+                          </div>
+                          <strong class="text-emerald-600 shrink-0">${formatIQD(sess.amountPaid)}</strong>
+                        </div>
+                      `).join('')}
+                    </div>
+                  `}
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-100">
+                  <button onclick="openAddFillingSessionModal('${escapeAttr(fc.id)}')" class="py-2.5 px-3 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+                    <i class="fa-solid fa-plus-circle"></i>
+                    <span>إضافة جلسة ودفعة</span>
+                  </button>
+                  <button onclick="sendFillingToPrintQueue('${escapeAttr(fc.id)}')" class="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+                    <i class="fa-solid fa-print text-teal-400"></i>
+                    <span>إرسال وصل للسكرتير</span>
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    function renderDoctorFillingsTab(clinic, cData) {
+      const cases = cData.fillingCases || [];
+      const q = (state.fillingsSearch || '').trim().toLowerCase();
+      const filtered = q
+        ? cases.filter(fc =>
+            (fc.patientName || '').toLowerCase().includes(q) ||
+            (fc.toothOrType || '').toLowerCase().includes(q)
+          )
+        : cases;
+
+      let totalCostAll = 0;
+      let totalPaidAll = 0;
+      cases.forEach(fc => {
+        totalCostAll += sanitizeNumber(fc.totalCost);
+        totalPaidAll += (fc.sessions || []).reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
+      });
+      const totalRemAll = Math.max(0, totalCostAll - totalPaidAll);
+
+      return `
+        <div class="space-y-5">
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">عدد حالات الحشوات</div><div class="text-2xl font-extrabold font-num mt-1">${cases.length}</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي كلفة الحشوات</div><div class="text-lg font-extrabold mt-1">${formatIQD(totalCostAll)}</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي الواصل</div><div class="text-lg font-extrabold text-emerald-600 mt-1">${formatIQD(totalPaidAll)}</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي المتبقي</div><div class="text-lg font-extrabold text-rose-600 mt-1">${formatIQD(totalRemAll)}</div></div>
+          </div>
+
+          <div class="bg-white p-4 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <input id="fill-search-input" type="text" value="${escapeHTML(state.fillingsSearch)}" oninput="handleSearchInput('fillingsSearch', this.value, 'fill-search-input')" placeholder="🔍 بحث باسم المريض أو رقم السن / نوع الحشوة..." class="flex-1 min-w-[220px] px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm outline-none focus:border-sky-500" />
+            <button onclick="openAddFillingCaseModal()" class="px-4 py-2.5 bg-sky-600 hover:bg-sky-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow-sm transition flex items-center gap-1.5">
+              <i class="fa-solid fa-plus"></i>
+              <span>إضافة حشوة جديدة</span>
+            </button>
+          </div>
+
+          ${renderFillingCaseCards(filtered, cData)}
         </div>
       `;
     }
@@ -2630,31 +3109,31 @@
             <div class="flex items-center gap-2">
               <span class="text-xs font-bold text-slate-600">المريض:</span>
               <select onchange="state.selectedPatientId=this.value; render();" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 font-bold text-sm outline-none">
-                ${patients.map(x => `<option value="${x.id}" ${x.id === p.id ? 'selected' : ''}>${escapeHTML(x.name)}</option>`).join('')}
+                ${patients.map(x => `<option value="${escapeAttr(x.id)}" ${x.id === p.id ? 'selected' : ''}>${escapeHTML(x.name)}</option>`).join('')}
               </select>
             </div>
-            <span class="text-xs font-bold text-teal-700 bg-teal-50 px-3 py-1.5 rounded-xl">وصفة إلكترونية جاهزة للإرسال للسكرتير أو واتساب</span>
+            <span class="text-xs font-bold text-teal-700 bg-teal-50 px-3 py-1.5 rounded-xl">وصفة طبية يدوية (يُصرف الدواء من الصيدلية مباشرة دون أي تسعير بالعيادة)</span>
           </div>
 
           <div class="grid lg:grid-cols-12 gap-4">
-            <div class="lg:col-span-6 bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-3">
-              <h4 class="font-bold text-slate-900 text-sm">مكتبة أدوية الأسنان (إضافة بضغطة زر)</h4>
-              <div class="space-y-2">
-                ${DENTAL_DRUGS.map((d, idx) => `
-                  <button onclick="addDrugToRx(${idx})" class="w-full text-right p-3 rounded-xl border border-slate-200 hover:border-teal-500 hover:bg-teal-50/50 transition flex items-center justify-between gap-2">
-                    <div>
-                      <div class="font-bold text-xs sm:text-sm font-en text-slate-900" dir="ltr">${d.name}</div>
-                      <div class="text-[11px] text-slate-500 mt-0.5">${d.dose}</div>
-                    </div>
-                    <span class="px-2.5 py-1 bg-teal-100 text-teal-700 rounded-lg text-xs font-bold shrink-0">+ إضافة</span>
-                  </button>
-                `).join('')}
+            <div class="lg:col-span-6 bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-4">
+              <div class="border-b border-slate-100 pb-3">
+                <h4 class="font-bold text-slate-900 text-sm">كتابة الوصفة الطبية يدوياً</h4>
+                <p class="text-xs text-slate-500 mt-0.5">أدخل اسم الدواء والجرعة وطريقة الاستخدام ثم أضفه للوصفة</p>
               </div>
-              <form onsubmit="addCustomDrugToRx(event)" class="pt-3 border-t border-slate-100 space-y-2">
-                <div class="text-xs font-bold text-slate-700">أو إضافة دواء مخصص:</div>
-                <input id="custom-drug-name" required placeholder="اسم الدواء (مثال: Flagyl 500mg)" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs" />
-                <input id="custom-drug-dose" required placeholder="الجرعة وطريقة الاستخدام" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs" />
-                <button type="submit" class="w-full py-2 bg-slate-900 text-white text-xs font-bold rounded-xl">إضافة للوصفة</button>
+              <form onsubmit="addCustomDrugToRx(event)" class="space-y-3.5">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1.5">اسم الدواء والتركيز</label>
+                  <input id="custom-drug-name" required placeholder="اكتب اسم الدواء والتركيز..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:border-teal-500 outline-none text-sm font-en" dir="ltr" />
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1.5">الجرعة وطريقة الاستخدام</label>
+                  <textarea id="custom-drug-dose" rows="3" required placeholder="مثال: حبة كل 12 ساعة بعد الأكل لمدة 5 أيام" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:border-teal-500 outline-none text-sm"></textarea>
+                </div>
+                <button type="submit" class="w-full py-3 bg-teal-600 hover:bg-teal-700 text-white text-sm font-bold rounded-xl shadow-sm transition flex items-center justify-center gap-2">
+                  <i class="fa-solid fa-plus"></i>
+                  <span>إضافة للوصفة</span>
+                </button>
               </form>
             </div>
 
@@ -2662,14 +3141,17 @@
               <div>
                 <div class="flex items-center justify-between border-b pb-3 mb-3">
                   <h4 class="font-bold text-slate-900 text-sm">الوصفة الحالية — ${escapeHTML(p.name)}</h4>
-                  <span class="font-en font-extrabold text-teal-600 text-lg">Rx</span>
+                  <div class="flex items-center gap-2">
+                    ${state.rxDraft.length > 0 ? `<button onclick="state.rxDraft=[]; render();" class="text-[11px] font-bold text-rose-600 hover:underline">مسح الكل</button>` : ''}
+                    <span class="font-en font-extrabold text-teal-600 text-lg">Rx</span>
+                  </div>
                 </div>
-                ${state.rxDraft.length === 0 ? `<div class="py-12 text-center text-slate-400 text-xs">اضغط على أي دواء من القائمة لإضافته للوصفة.</div>` : `
+                ${state.rxDraft.length === 0 ? `<div class="py-12 text-center text-slate-400 text-xs">اكتب اسم الدواء والجرعة ثم اضغط "إضافة للوصفة".</div>` : `
                   <div class="space-y-2">
                     ${state.rxDraft.map((d, i) => `
                       <div class="p-3 bg-slate-50 rounded-xl flex items-start justify-between gap-2">
                         <div>
-                          <div class="font-bold text-xs sm:text-sm font-en" dir="ltr">${escapeHTML(d.name)}</div>
+                          <div class="font-bold text-xs sm:text-sm font-en" dir="ltr">${i + 1}. ${escapeHTML(d.name)}</div>
                           <div class="text-xs text-slate-600 mt-0.5">${escapeHTML(d.dose)}</div>
                         </div>
                         <button onclick="state.rxDraft.splice(${i},1); render();" class="text-rose-500 text-xs font-bold px-2">✕</button>
@@ -2679,11 +3161,11 @@
                 `}
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-3 border-t">
-                <button onclick="sendRxToSecretaryPrintQueue('${p.id}')" class="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 transition">
+                <button onclick="sendRxToSecretaryPrintQueue('${escapeAttr(p.id)}')" class="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 transition">
                   <i class="fa-solid fa-print text-teal-400"></i>
                   <span>إرسال للطباعة عند السكرتير</span>
                 </button>
-                <button onclick="sendRxWhatsApp('${p.id}')" class="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 transition">
+                <button onclick="sendRxWhatsApp('${escapeAttr(p.id)}')" class="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 transition">
                   <i class="fa-brands fa-whatsapp"></i>
                   <span>إرسال واتساب</span>
                 </button>
@@ -2696,12 +3178,13 @@
 
     function renderDailyCashboxTab(clinic, cData, stats) {
       const isSecretary = state.session?.role === 'secretary';
+      const cashboxRows = stats.cashboxRows || stats.rows;
       return `
         <div class="space-y-5">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 class="text-base sm:text-lg font-bold text-slate-900">الصندوق اليومي وإغلاق اليومية (${stats.today})</h3>
-              <p class="text-xs text-slate-500">كشف دقيق بحساب مراجعي اليوم فقط</p>
+              <p class="text-xs text-slate-500">كشف دقيق بالدفعات الفعلية المسجلة بتاريخ اليوم فقط (كشفيات + حشوات / أقساط)</p>
             </div>
             ${isSecretary ? `
               <button onclick="printDailyClosingReport()" class="px-4 py-2.5 bg-[#0F172A] text-white text-xs font-bold rounded-xl flex items-center gap-2">
@@ -2720,15 +3203,15 @@
           <div class="bg-white rounded-2xl border border-slate-200 overflow-x-auto">
             <table class="w-full text-right text-xs sm:text-sm">
               <thead class="bg-slate-50 border-b text-slate-500">
-                <tr><th class="p-3">المراجع</th><th class="p-3">الوقت</th><th class="p-3">الكشفية</th><th class="p-3">العلاج</th><th class="p-3">الواصل</th><th class="p-3">المتبقي</th></tr>
+                <tr><th class="p-3">المراجع</th><th class="p-3">الوقت</th><th class="p-3">الكشفية</th><th class="p-3">حشوات / أقساط</th><th class="p-3">الواصل</th><th class="p-3">المتبقي</th></tr>
               </thead>
               <tbody class="divide-y divide-slate-100">
-                ${stats.rows.length === 0 ? `<tr><td colspan="6" class="p-8 text-center text-slate-400">لا توجد حركات اليوم.</td></tr>` : stats.rows.map(r => `
+                ${cashboxRows.length === 0 ? `<tr><td colspan="6" class="p-8 text-center text-slate-400">لا توجد حركات اليوم.</td></tr>` : cashboxRows.map(r => `
                   <tr>
                     <td class="p-3 font-bold">${escapeHTML(r.patientName)}</td>
                     <td class="p-3">${escapeHTML(r.time)}</td>
                     <td class="p-3">${formatIQD(r.consultFee)}</td>
-                    <td class="p-3">${formatIQD(r.treatCost)}</td>
+                    <td class="p-3 font-semibold text-indigo-700">${formatIQD(r.fillingsInstallmentsToday)}</td>
                     <td class="p-3 font-bold text-emerald-600">${formatIQD(r.paidToday)}</td>
                     <td class="p-3 font-bold ${r.remainingToday > 0 ? 'text-rose-600' : 'text-slate-400'}">${formatIQD(r.remainingToday)}</td>
                   </tr>
@@ -2984,11 +3467,6 @@
       }
     }
 
-    function addDrugToRx(idx) {
-      if (!DENTAL_DRUGS[idx]) return;
-      state.rxDraft.push({ ...DENTAL_DRUGS[idx] });
-      render();
-    }
     function addCustomDrugToRx(e) {
       e.preventDefault();
       const name = (document.getElementById('custom-drug-name')?.value || '').trim();
@@ -2997,6 +3475,580 @@
       state.rxDraft.push({ name, dose });
       e.target.reset();
       render();
+      setTimeout(() => { document.getElementById('custom-drug-name')?.focus(); }, 30);
+    }
+
+    // =========================================================================
+    // INSTALLMENTS (الأقساط) & FILLINGS (الحشوات) MANAGEMENT + PRINT QUEUE
+    // =========================================================================
+    function openAddInstallmentPlanModal(preselectedPatientId = '') {
+      const cData = getActiveClinicData();
+      if (cData.patients.length === 0) {
+        showToast('لا يوجد مرضى مسجلون بعد. أضف مريضاً أولاً من السكرتير.', 'warning');
+        return;
+      }
+      const targetPid = preselectedPatientId || state.selectedPatientId || cData.patients[0].id;
+      openModal(`
+        <form onsubmit="saveInstallmentPlan(event)" class="p-6 space-y-3.5">
+          <div class="flex justify-between items-center border-b pb-3">
+            <h3 class="font-bold text-slate-900 text-sm sm:text-base">إضافة خطة قسط جديدة</h3>
+            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700">✕</button>
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-600 mb-1">اسم المريض</label>
+            <select id="inst-patient" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 font-bold text-sm">
+              ${cData.patients.map(p => `<option value="${escapeAttr(p.id)}" ${p.id === targetPid ? 'selected' : ''}>${escapeHTML(p.name)} — ${escapeHTML(p.phone)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-600 mb-1">نوع العمل / القسط</label>
+            <input id="inst-work-type" required placeholder="مثال: تقويم أسنان، زراعة أسنان، تغليف زيركون..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-bold text-slate-600 mb-1">المبلغ الكلي المتفق عليه (د.ع)</label>
+              <input id="inst-total" type="text" inputmode="numeric" required placeholder="مثال: 1500000" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num font-bold" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-600 mb-1">الدفعة الأولى اليوم (اختياري)</label>
+              <input id="inst-initial-paid" type="text" inputmode="numeric" value="0" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num" />
+            </div>
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-600 mb-1">الطبيب المعالج</label>
+            <select id="inst-doctor" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+              ${cData.doctors.map(d => `<option value="${escapeAttr(d.id)}">${escapeHTML(d.name)}</option>`).join('')}
+            </select>
+          </div>
+          <input id="inst-note" placeholder="ملاحظات الاتفاق (اختياري)" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+          <button type="submit" class="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-sm transition">حفظ خطة القسط</button>
+        </form>
+      `);
+    }
+
+    async function saveInstallmentPlan(e) {
+      e.preventDefault();
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const patientId = document.getElementById('inst-patient')?.value || '';
+        const p = cData.patients.find(x => x.id === patientId);
+        if (!p) return showToast('يرجى اختيار مريض صالح', 'error');
+
+        const workType = (document.getElementById('inst-work-type')?.value || '').trim();
+        const totalAgreed = sanitizeNumber(document.getElementById('inst-total')?.value);
+        const initialPaid = sanitizeNumber(document.getElementById('inst-initial-paid')?.value);
+        const doctorId = document.getElementById('inst-doctor')?.value || cData.doctors[0]?.id || '';
+        const note = (document.getElementById('inst-note')?.value || '').trim();
+
+        if (!workType || totalAgreed <= 0) {
+          showToast('يرجى إدخال نوع العمل ومبلغ كلي أكبر من صفر', 'warning');
+          return;
+        }
+
+        const now = Date.now();
+        const planId = 'inst-' + now;
+        const today = todayISO();
+        const planPayments = [];
+        if (initialPaid > 0) {
+          planPayments.push({ id: 'instpay-' + now, date: today, amount: initialPaid, doctorId, note: 'دفعة أولى' });
+        }
+
+        const plan = {
+          id: planId,
+          patientId: p.id,
+          patientName: p.name,
+          patientPhone: p.phone || '',
+          workType,
+          totalAgreed,
+          doctorId,
+          createdAt: today,
+          note,
+          payments: planPayments
+        };
+
+        if (!cData.installmentPlans) cData.installmentPlans = [];
+        cData.installmentPlans.unshift(plan);
+
+        p.totalCost = sanitizeNumber(p.totalCost) + totalAgreed;
+        if (initialPaid > 0) {
+          p.paid = sanitizeNumber(p.paid) + initialPaid;
+          p.payments.push({ id: 'pay-' + now, date: today, amount: initialPaid, type: 'installment', planId, doctorId, note: `دفعة أولى قسط: ${workType}` });
+        }
+
+        await syncClinicSubPath(clinic.id, ['installmentPlans', 'patients']);
+        closeModal();
+        showToast(`تم تسجيل خطة قسط (${workType}) للمريض ${p.name} ✅`, 'success');
+        render();
+      } catch (err) {
+        console.error('saveInstallmentPlan error:', err);
+        showToast('تعذر حفظ خطة القسط', 'error');
+      } finally {
+        state.submittingAction = false;
+      }
+    }
+
+    function openAddInstallmentPaymentModal(planId) {
+      const cData = getActiveClinicData();
+      const pl = (cData.installmentPlans || []).find(x => x.id === planId);
+      if (!pl) return;
+      const paidTotal = (pl.payments || []).reduce((s, x) => s + sanitizeNumber(x.amount), 0);
+      const rem = Math.max(0, sanitizeNumber(pl.totalAgreed) - paidTotal);
+
+      openModal(`
+        <form onsubmit="saveInstallmentPayment(event, '${escapeAttr(planId)}', false)" class="p-6 space-y-3.5">
+          <div class="flex justify-between items-center border-b pb-3">
+            <div>
+              <h3 class="font-bold text-slate-900 text-sm sm:text-base">إضافة دفعة قسط</h3>
+              <p class="text-xs text-slate-500">${escapeHTML(pl.patientName)} — ${escapeHTML(pl.workType)}</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700">✕</button>
+          </div>
+          <div class="grid grid-cols-3 gap-2 bg-slate-50 p-2.5 rounded-xl text-center text-xs">
+            <div><span class="text-slate-500 block">المتفق عليه</span><strong>${formatIQD(pl.totalAgreed)}</strong></div>
+            <div><span class="text-slate-500 block">الواصل</span><strong class="text-emerald-600">${formatIQD(paidTotal)}</strong></div>
+            <div><span class="text-slate-500 block">المتبقي</span><strong class="text-rose-600">${formatIQD(rem)}</strong></div>
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-bold text-slate-600 mb-1">مبلغ الدفعة (د.ع)</label>
+              <input id="inst-pay-amount" type="text" inputmode="numeric" required value="${rem > 0 ? Math.min(rem, 100000) : 50000}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 font-bold font-num text-sm" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-600 mb-1">تاريخ الدفعة</label>
+              <input id="inst-pay-date" type="date" required value="${todayISO()}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num" />
+            </div>
+          </div>
+          <input id="inst-pay-note" placeholder="ملاحظة الدفعة (مثال: القسط الشهري الثاني)" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+            <button type="submit" class="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs sm:text-sm transition">حفظ الدفعة</button>
+            <button type="button" onclick="saveInstallmentPayment(event, '${escapeAttr(planId)}', true)" class="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition">
+              <i class="fa-solid fa-print text-teal-400"></i>
+              <span>حفظ وإرسال للسكرتير</span>
+            </button>
+          </div>
+        </form>
+      `);
+    }
+
+    async function saveInstallmentPayment(e, planId, sendToPrint = false) {
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const pl = (cData.installmentPlans || []).find(x => x.id === planId);
+        if (!pl) return;
+        const p = cData.patients.find(x => x.id === pl.patientId);
+
+        const amount = sanitizeNumber(document.getElementById('inst-pay-amount')?.value);
+        const payDate = (document.getElementById('inst-pay-date')?.value || todayISO()).trim() || todayISO();
+        const note = (document.getElementById('inst-pay-note')?.value || '').trim();
+        if (amount <= 0) {
+          showToast('يرجى إدخال مبلغ دفعة أكبر من صفر', 'warning');
+          return;
+        }
+
+        const now = Date.now();
+        const doctorId = pl.doctorId || cData.doctors[0]?.id || '';
+        if (!pl.payments) pl.payments = [];
+        pl.payments.push({ id: 'instpay-' + now, date: payDate, amount, doctorId, note });
+
+        if (p) {
+          p.paid = sanitizeNumber(p.paid) + amount;
+          if (p.paid > sanitizeNumber(p.totalCost)) p.totalCost = p.paid;
+          p.payments.push({ id: 'pay-' + now, date: payDate, amount, type: 'installment', planId: pl.id, doctorId, note: note || `دفعة قسط: ${pl.workType}` });
+        }
+
+        await syncClinicSubPath(clinic.id, ['installmentPlans', 'patients']);
+
+        if (sendToPrint) {
+          const totalPaid = pl.payments.reduce((s, x) => s + sanitizeNumber(x.amount), 0);
+          const rem = Math.max(0, sanitizeNumber(pl.totalAgreed) - totalPaid);
+          const docObj = cData.doctors.find(d => d.id === doctorId);
+          await enqueuePrintJob(clinic.id, {
+            type: 'installment',
+            typeLabel: 'وصل دفعة قسط',
+            patientId: pl.patientId,
+            patientName: pl.patientName,
+            patientPhone: p?.phone || pl.patientPhone || '',
+            doctorName: docObj ? docObj.name : clinic.doctor,
+            workType: pl.workType,
+            paymentNote: note,
+            paidNow: amount,
+            totalAgreed: sanitizeNumber(pl.totalAgreed),
+            totalPaid,
+            remaining: rem,
+            date: payDate,
+            time: new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' })
+          });
+          showToast('تم حفظ دفعة القسط وإرسال الوصل للطباعة عند السكرتير ✅', 'success');
+        } else {
+          showToast(`تم تسجيل دفعة قسط بقيمة ${formatIQDPlain(amount)} ✅`, 'success');
+        }
+
+        closeModal();
+        render();
+      } catch (err) {
+        console.error('saveInstallmentPayment error:', err);
+        showToast('تعذر حفظ دفعة القسط', 'error');
+      } finally {
+        setTimeout(() => { state.submittingAction = false; }, 350);
+      }
+    }
+
+    async function sendInstallmentToPrintQueue(planId) {
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const pl = (cData.installmentPlans || []).find(x => x.id === planId);
+        if (!pl) return;
+        const p = cData.patients.find(x => x.id === pl.patientId);
+        const pays = pl.payments || [];
+        const lastPay = pays.length > 0 ? pays[pays.length - 1] : null;
+        const totalPaid = pays.reduce((s, x) => s + sanitizeNumber(x.amount), 0);
+        const rem = Math.max(0, sanitizeNumber(pl.totalAgreed) - totalPaid);
+        const docObj = cData.doctors.find(d => d.id === pl.doctorId);
+
+        await enqueuePrintJob(clinic.id, {
+          type: 'installment',
+          typeLabel: 'وصل دفعة قسط',
+          patientId: pl.patientId,
+          patientName: pl.patientName,
+          patientPhone: p?.phone || pl.patientPhone || '',
+          doctorName: docObj ? docObj.name : clinic.doctor,
+          workType: pl.workType,
+          paymentNote: lastPay?.note || pl.note || '',
+          paidNow: lastPay ? sanitizeNumber(lastPay.amount) : 0,
+          totalAgreed: sanitizeNumber(pl.totalAgreed),
+          totalPaid,
+          remaining: rem,
+          date: lastPay?.date || todayISO(),
+          time: new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' })
+        });
+        showToast('تم إرسال وصل القسط للطباعة عند السكرتير فوراً ✅', 'success');
+      } catch (err) {
+        console.error('sendInstallmentToPrintQueue error:', err);
+        showToast('تعذر إرسال وصل القسط للطباعة', 'error');
+      } finally {
+        setTimeout(() => { state.submittingAction = false; }, 350);
+      }
+    }
+
+    async function deleteInstallmentPlan(planId) {
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        cData.installmentPlans = (cData.installmentPlans || []).filter(x => x.id !== planId);
+        await syncClinicSubPath(clinic.id, ['installmentPlans']);
+        showToast('تم حذف خطة القسط', 'info');
+        render();
+      } catch (err) {
+        console.error('deleteInstallmentPlan error:', err);
+        showToast('تعذر حذف خطة القسط', 'error');
+      }
+    }
+
+    function openAddFillingCaseModal(preselectedPatientId = '') {
+      const cData = getActiveClinicData();
+      if (cData.patients.length === 0) {
+        showToast('لا يوجد مرضى مسجلون بعد. أضف مريضاً أولاً من السكرتير.', 'warning');
+        return;
+      }
+      const targetPid = preselectedPatientId || state.selectedPatientId || cData.patients[0].id;
+      openModal(`
+        <form onsubmit="saveFillingCase(event)" class="p-6 space-y-3.5">
+          <div class="flex justify-between items-center border-b pb-3">
+            <h3 class="font-bold text-slate-900 text-sm sm:text-base">إضافة حشوة جديدة (جلسات ودفعات)</h3>
+            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700">✕</button>
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-600 mb-1">اسم المريض</label>
+            <select id="fill-patient" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 font-bold text-sm">
+              ${cData.patients.map(p => `<option value="${escapeAttr(p.id)}" ${p.id === targetPid ? 'selected' : ''}>${escapeHTML(p.name)} — ${escapeHTML(p.phone)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-600 mb-1">رقم السن أو نوع الحشوة</label>
+            <input id="fill-tooth-type" required placeholder="مثال: سن #16 — حشوة جذر + حشوة ضوئية" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-bold text-slate-600 mb-1">الكلفة الكلية للحشوة (د.ع)</label>
+              <input id="fill-total" type="text" inputmode="numeric" required placeholder="مثال: 120000" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num font-bold" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-600 mb-1">دفعة الجلسة الأولى (اختياري)</label>
+              <input id="fill-initial-paid" type="text" inputmode="numeric" value="0" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num" />
+            </div>
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-600 mb-1">الطبيب المعالج</label>
+            <select id="fill-doctor" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+              ${cData.doctors.map(d => `<option value="${escapeAttr(d.id)}">${escapeHTML(d.name)}</option>`).join('')}
+            </select>
+          </div>
+          <textarea id="fill-initial-note" rows="2" placeholder="ملاحظة الجلسة الأولى (اختياري - مثال: فتح عصب وحشوة مؤقتة)" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"></textarea>
+          <button type="submit" class="w-full py-3 bg-sky-600 hover:bg-sky-700 text-white font-bold rounded-xl text-sm transition">حفظ سجل الحشوة</button>
+        </form>
+      `);
+    }
+
+    async function saveFillingCase(e) {
+      e.preventDefault();
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const patientId = document.getElementById('fill-patient')?.value || '';
+        const p = cData.patients.find(x => x.id === patientId);
+        if (!p) return showToast('يرجى اختيار مريض صالح', 'error');
+
+        const toothOrType = (document.getElementById('fill-tooth-type')?.value || '').trim();
+        const totalCost = sanitizeNumber(document.getElementById('fill-total')?.value);
+        const initialPaid = sanitizeNumber(document.getElementById('fill-initial-paid')?.value);
+        const doctorId = document.getElementById('fill-doctor')?.value || cData.doctors[0]?.id || '';
+        const initialNote = (document.getElementById('fill-initial-note')?.value || '').trim();
+
+        if (!toothOrType || totalCost <= 0) {
+          showToast('يرجى إدخال رقم السن/نوع الحشوة وكلفة أكبر من صفر', 'warning');
+          return;
+        }
+
+        const now = Date.now();
+        const fillingId = 'fill-' + now;
+        const today = todayISO();
+        const sessions = [];
+        if (initialPaid > 0 || initialNote) {
+          sessions.push({
+            id: 'fsess-' + now,
+            date: today,
+            note: initialNote || 'الجلسة الأولى',
+            amountPaid: initialPaid,
+            doctorId
+          });
+        }
+
+        const fillingCase = {
+          id: fillingId,
+          patientId: p.id,
+          patientName: p.name,
+          patientPhone: p.phone || '',
+          toothOrType,
+          totalCost,
+          doctorId,
+          createdAt: today,
+          sessions
+        };
+
+        if (!cData.fillingCases) cData.fillingCases = [];
+        cData.fillingCases.unshift(fillingCase);
+
+        p.totalCost = sanitizeNumber(p.totalCost) + totalCost;
+        if (initialPaid > 0) {
+          p.paid = sanitizeNumber(p.paid) + initialPaid;
+          p.payments.push({ id: 'pay-' + now, date: today, amount: initialPaid, type: 'filling', fillingId, doctorId, note: `حشوة (${toothOrType})` + (initialNote ? ` — ${initialNote}` : '') });
+        }
+
+        await syncClinicSubPath(clinic.id, ['fillingCases', 'patients']);
+        closeModal();
+        showToast(`تم تسجيل حشوة (${toothOrType}) للمريض ${p.name} ✅`, 'success');
+        render();
+      } catch (err) {
+        console.error('saveFillingCase error:', err);
+        showToast('تعذر حفظ سجل الحشوة', 'error');
+      } finally {
+        state.submittingAction = false;
+      }
+    }
+
+    function openAddFillingSessionModal(fillingId) {
+      const cData = getActiveClinicData();
+      const fc = (cData.fillingCases || []).find(x => x.id === fillingId);
+      if (!fc) return;
+      const paidTotal = (fc.sessions || []).reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
+      const rem = Math.max(0, sanitizeNumber(fc.totalCost) - paidTotal);
+
+      openModal(`
+        <form onsubmit="saveFillingSession(event, '${escapeAttr(fillingId)}', false)" class="p-6 space-y-3.5">
+          <div class="flex justify-between items-center border-b pb-3">
+            <div>
+              <h3 class="font-bold text-slate-900 text-sm sm:text-base">إضافة جلسة ودفعة حشوة</h3>
+              <p class="text-xs text-slate-500">${escapeHTML(fc.patientName)} — ${escapeHTML(fc.toothOrType)}</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700">✕</button>
+          </div>
+          <div class="grid grid-cols-3 gap-2 bg-slate-50 p-2.5 rounded-xl text-center text-xs">
+            <div><span class="text-slate-500 block">الكلفة الكلية</span><strong>${formatIQD(fc.totalCost)}</strong></div>
+            <div><span class="text-slate-500 block">الواصل</span><strong class="text-emerald-600">${formatIQD(paidTotal)}</strong></div>
+            <div><span class="text-slate-500 block">المتبقي</span><strong class="text-rose-600">${formatIQD(rem)}</strong></div>
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-bold text-slate-600 mb-1">المبلغ المدفوع بالجلسة (د.ع)</label>
+              <input id="fill-sess-amount" type="text" inputmode="numeric" value="${rem > 0 ? Math.min(rem, 50000) : 0}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 font-bold font-num text-sm" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-600 mb-1">تاريخ الجلسة</label>
+              <input id="fill-sess-date" type="date" required value="${todayISO()}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num" />
+            </div>
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-600 mb-1">ملاحظة الطبيب في الجلسة</label>
+            <textarea id="fill-sess-note" rows="2" required placeholder="مثال: تنظيف القنوات وتجفيفها، أو إتمام الحشوة الضوئية النهائية" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"></textarea>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+            <button type="submit" class="w-full py-2.5 bg-sky-600 hover:bg-sky-700 text-white font-bold rounded-xl text-xs sm:text-sm transition">حفظ الجلسة والدفعة</button>
+            <button type="button" onclick="saveFillingSession(event, '${escapeAttr(fillingId)}', true)" class="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition">
+              <i class="fa-solid fa-print text-teal-400"></i>
+              <span>حفظ وإرسال للسكرتير</span>
+            </button>
+          </div>
+        </form>
+      `);
+    }
+
+    async function saveFillingSession(e, fillingId, sendToPrint = false) {
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const fc = (cData.fillingCases || []).find(x => x.id === fillingId);
+        if (!fc) return;
+        const p = cData.patients.find(x => x.id === fc.patientId);
+
+        const amountPaid = sanitizeNumber(document.getElementById('fill-sess-amount')?.value);
+        const sessDate = (document.getElementById('fill-sess-date')?.value || todayISO()).trim() || todayISO();
+        const note = (document.getElementById('fill-sess-note')?.value || '').trim();
+        if (!note && amountPaid <= 0) {
+          showToast('يرجى إدخال ملاحظة الجلسة أو المبلغ المدفوع', 'warning');
+          return;
+        }
+
+        const now = Date.now();
+        const doctorId = fc.doctorId || cData.doctors[0]?.id || '';
+        if (!fc.sessions) fc.sessions = [];
+        fc.sessions.push({
+          id: 'fsess-' + now,
+          date: sessDate,
+          note: note || 'جلسة حشوة',
+          amountPaid,
+          doctorId
+        });
+
+        if (p && amountPaid > 0) {
+          p.paid = sanitizeNumber(p.paid) + amountPaid;
+          if (p.paid > sanitizeNumber(p.totalCost)) p.totalCost = p.paid;
+          p.payments.push({ id: 'pay-' + now, date: sessDate, amount: amountPaid, type: 'filling', fillingId: fc.id, doctorId, note: `جلسة حشوة (${fc.toothOrType})` + (note ? ` — ${note}` : '') });
+        }
+
+        await syncClinicSubPath(clinic.id, ['fillingCases', 'patients']);
+
+        if (sendToPrint) {
+          const totalPaid = fc.sessions.reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
+          const rem = Math.max(0, sanitizeNumber(fc.totalCost) - totalPaid);
+          const docObj = cData.doctors.find(d => d.id === doctorId);
+          await enqueuePrintJob(clinic.id, {
+            type: 'filling',
+            typeLabel: 'وصل جلسة حشوة',
+            patientId: fc.patientId,
+            patientName: fc.patientName,
+            patientPhone: p?.phone || fc.patientPhone || '',
+            doctorName: docObj ? docObj.name : clinic.doctor,
+            toothOrType: fc.toothOrType,
+            sessionDate: sessDate,
+            sessionNote: note || 'جلسة حشوة',
+            paidNow: amountPaid,
+            totalCost: sanitizeNumber(fc.totalCost),
+            totalPaid,
+            remaining: rem,
+            date: sessDate,
+            time: new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' })
+          });
+          showToast('تم حفظ الجلسة وإرسال الوصل للطباعة عند السكرتير ✅', 'success');
+        } else {
+          showToast('تم تسجيل جلسة ودفعة الحشوة بنجاح ✅', 'success');
+        }
+
+        closeModal();
+        render();
+      } catch (err) {
+        console.error('saveFillingSession error:', err);
+        showToast('تعذر حفظ جلسة الحشوة', 'error');
+      } finally {
+        setTimeout(() => { state.submittingAction = false; }, 350);
+      }
+    }
+
+    async function sendFillingToPrintQueue(fillingId) {
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const fc = (cData.fillingCases || []).find(x => x.id === fillingId);
+        if (!fc) return;
+        const p = cData.patients.find(x => x.id === fc.patientId);
+        const sessions = fc.sessions || [];
+        const lastSess = sessions.length > 0 ? sessions[sessions.length - 1] : null;
+        const totalPaid = sessions.reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
+        const rem = Math.max(0, sanitizeNumber(fc.totalCost) - totalPaid);
+        const docObj = cData.doctors.find(d => d.id === fc.doctorId);
+
+        await enqueuePrintJob(clinic.id, {
+          type: 'filling',
+          typeLabel: 'وصل جلسة حشوة',
+          patientId: fc.patientId,
+          patientName: fc.patientName,
+          patientPhone: p?.phone || fc.patientPhone || '',
+          doctorName: docObj ? docObj.name : clinic.doctor,
+          toothOrType: fc.toothOrType,
+          sessionDate: lastSess?.date || todayISO(),
+          sessionNote: lastSess?.note || '',
+          paidNow: lastSess ? sanitizeNumber(lastSess.amountPaid) : 0,
+          totalCost: sanitizeNumber(fc.totalCost),
+          totalPaid,
+          remaining: rem,
+          date: lastSess?.date || todayISO(),
+          time: new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' })
+        });
+        showToast('تم إرسال وصل الحشوة للطباعة عند السكرتير فوراً ✅', 'success');
+      } catch (err) {
+        console.error('sendFillingToPrintQueue error:', err);
+        showToast('تعذر إرسال وصل الحشوة للطباعة', 'error');
+      } finally {
+        setTimeout(() => { state.submittingAction = false; }, 350);
+      }
+    }
+
+    async function deleteFillingCase(fillingId) {
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        cData.fillingCases = (cData.fillingCases || []).filter(x => x.id !== fillingId);
+        await syncClinicSubPath(clinic.id, ['fillingCases']);
+        showToast('تم حذف سجل الحشوة', 'info');
+        render();
+      } catch (err) {
+        console.error('deleteFillingCase error:', err);
+        showToast('تعذر حذف سجل الحشوة', 'error');
+      }
     }
     function sendRxWhatsApp(patientId) {
       const clinic = getActiveClinicMeta();
