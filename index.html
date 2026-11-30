@@ -140,6 +140,7 @@
     const DB_ROOT = 'mina_os_v1';
     const CACHE_KEY = 'mina_os_v1_cache';
     const SESSION_KEY = 'mina_os_v1_session';
+    const CLIENT_TAB_ID = 'tab_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
 
     // =========================================================================
     // 2. BRANDING CONSTANTS, INLINE SVG LOGO & PWA MANIFEST
@@ -150,7 +151,8 @@
     const COMPANY_NAME = 'شركة ايرو للحلول البرمجية (AREO)';
     const COMPANY_ADDRESS = 'ديالى – بعقوبة – شارع الطابو';
     const SUPER_ADMIN_EMAIL = 'admin@mina-os.com';
-    const SUPER_ADMIN_PASS = 'admin123';
+    // SHA-256 digest of default super-admin password (overrideable via RTDB admins/superadmin/passwordHash)
+    const SUPER_ADMIN_PASS_HASH = 'sha256:240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9';
 
     function getLogoSVG(sizeClass = 'w-10 h-10') {
       return `
@@ -184,10 +186,12 @@
           ]
         };
         const blob = new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' });
+        const manifestUrl = URL.createObjectURL(blob);
         const link = document.createElement('link');
         link.rel = 'manifest';
-        link.href = URL.createObjectURL(blob);
+        link.href = manifestUrl;
         document.head.appendChild(link);
+        window.addEventListener('beforeunload', () => { try { URL.revokeObjectURL(manifestUrl); } catch (_) {} });
       } catch (e) {}
     })();
 
@@ -235,7 +239,7 @@
     };
 
     // =========================================================================
-    // 3. SANITIZERS, DATE HELPERS & AUDIO CHIME
+    // 3. SANITIZERS, INTERNATIONAL WHATSAPP, CRYPTO & AUDIO CHIME
     // =========================================================================
     function normalizeDigits(str) {
       if (str === null || str === undefined) return '';
@@ -246,29 +250,65 @@
 
     function sanitizeNumber(val, fallback = 0) {
       const cleaned = normalizeDigits(val).replace(/[^0-9.]/g, '');
+      if (!cleaned) return fallback;
       const n = Number(cleaned);
       if (!Number.isFinite(n) || n < 0) return fallback;
       return n;
     }
 
     function sanitizePhone(val) {
-      return normalizeDigits(val).replace(/[^0-9+]/g, '');
+      return normalizeDigits(val).replace(/[^0-9+]/g, '').replace(/(?!^)\+/g, '');
+    }
+
+    /**
+     * Converts any local/international phone string into a strict digits-only
+     * WhatsApp wa.me international format (defaulting Iraqi numbers to 964).
+     * Returns '' if the resulting number is invalid (< 10 or > 15 digits).
+     */
+    function formatWhatsAppInternational(rawPhone, defaultCountryCode = '964') {
+      let digits = normalizeDigits(rawPhone).replace(/[^0-9]/g, '');
+      if (!digits) return '';
+      if (digits.startsWith('00')) {
+        digits = digits.slice(2);
+      }
+      if (digits.startsWith(defaultCountryCode + '0')) {
+        digits = defaultCountryCode + digits.slice(defaultCountryCode.length + 1);
+      } else if (digits.startsWith('0')) {
+        digits = defaultCountryCode + digits.replace(/^0+/, '');
+      } else if (digits.length === 10 && digits.startsWith('7')) {
+        digits = defaultCountryCode + digits;
+      }
+      if (digits.length < 10 || digits.length > 15) return '';
+      return digits;
+    }
+
+    function formatDisplayPhone(rawPhone) {
+      const clean = sanitizePhone(rawPhone);
+      if (!clean) return '';
+      const intl = formatWhatsAppInternational(clean);
+      if (intl) return '+' + intl;
+      return clean;
     }
 
     function getClinicWhatsAppPhone(clinic) {
       if (!clinic) return '';
       const wp = String(clinic.whatsappPhone || '').trim();
-      return wp || String(clinic.phone || '').trim();
+      const raw = wp || String(clinic.phone || '').trim();
+      return formatDisplayPhone(raw);
     }
 
     function todayISO() { return new Date().toISOString().split('T')[0]; }
     function addDays(dateStr, days) {
-      const d = new Date(dateStr);
-      d.setDate(d.getDate() + days);
-      return d.toISOString().split('T')[0];
+      const base = new Date(dateStr);
+      if (isNaN(base.getTime())) return todayISO();
+      base.setDate(base.getDate() + days);
+      return base.toISOString().split('T')[0];
     }
     function daysRemaining(endDateStr) {
-      return Math.ceil((new Date(endDateStr) - new Date(todayISO())) / (1000 * 60 * 60 * 24));
+      if (!endDateStr) return -1;
+      const target = new Date(endDateStr);
+      if (isNaN(target.getTime())) return -1;
+      return Math.ceil((target - new Date(todayISO())) / (1000 * 60 * 60 * 24));
     }
     function formatIQD(num) {
       return `<span class="font-num">${Math.round(Number(num || 0)).toLocaleString('en-US')}</span> د.ع`;
@@ -277,39 +317,90 @@
       return Math.round(Number(num || 0)).toLocaleString('en-US') + ' د.ع';
     }
     function escapeHTML(str) {
-      return String(str || '').replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
+      return String(str ?? '').replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
+    }
+    function escapeAttr(str) {
+      return String(str ?? '').replace(/[^a-zA-Z0-9_\-.]/g, '');
+    }
+    function isSafeImageDataURL(url) {
+      return typeof url === 'string' && /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(url);
     }
 
+    async function hashSecret(plain) {
+      const raw = String(plain || '');
+      if (raw.startsWith('sha256:')) return raw;
+      try {
+        if (window.crypto && window.crypto.subtle) {
+          const data = new TextEncoder().encode(raw);
+          const buf = await window.crypto.subtle.digest('SHA-256', data);
+          const hex = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+          return 'sha256:' + hex;
+        }
+      } catch (e) {}
+      return raw;
+    }
+
+    async function verifySecret(plain, stored) {
+      if (!stored || typeof stored !== 'string') return false;
+      if (stored.startsWith('sha256:')) {
+        const hashed = await hashSecret(plain);
+        return hashed === stored;
+      }
+      return String(plain) === stored;
+    }
+
+    let sharedAudioCtx = null;
     function playNotificationChime() {
       try {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) return;
-        const ctx = new AudioCtx();
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
+        if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+          sharedAudioCtx = new AudioCtx();
+        }
+        if (sharedAudioCtx.state === 'suspended') {
+          sharedAudioCtx.resume().catch(() => {});
+        }
+        const osc = sharedAudioCtx.createOscillator();
+        const gain = sharedAudioCtx.createGain();
         osc.type = 'sine';
-        osc.frequency.setValueAtTime(660, ctx.currentTime);
-        osc.frequency.exponentialRampToValueAtTime(920, ctx.currentTime + 0.15);
-        gain.gain.setValueAtTime(0.14, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.38);
+        osc.frequency.setValueAtTime(660, sharedAudioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(920, sharedAudioCtx.currentTime + 0.15);
+        gain.gain.setValueAtTime(0.14, sharedAudioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, sharedAudioCtx.currentTime + 0.38);
         osc.connect(gain);
-        gain.connect(ctx.destination);
+        gain.connect(sharedAudioCtx.destination);
+        osc.onended = () => {
+          try { osc.disconnect(); gain.disconnect(); } catch (_) {}
+        };
         osc.start();
-        osc.stop(ctx.currentTime + 0.4);
+        osc.stop(sharedAudioCtx.currentTime + 0.4);
       } catch (e) {}
     }
 
     // =========================================================================
-    // 4. APPLICATION STATE & SEED DATA
+    // 4. APPLICATION STATE (ZERO DEMO DATA)
     // =========================================================================
     const state = {
       clinicsMap: {},
       clinicDataMap: {},
       printQueueMap: {},
+      superAdminHash: SUPER_ADMIN_PASS_HASH,
       activeListenerId: null,
+      activeListenerRef: null,
+      activeListenerCb: null,
       activePrintListenerId: null,
+      activePrintListenerRef: null,
+      activePrintListenerCb: null,
+      connectedRef: null,
+      connectedCb: null,
+      clinicsRef: null,
+      clinicsCb: null,
+      adminRef: null,
+      adminCb: null,
       seenPrintJobIds: {},
+      printingJobIds: new Set(),
       activePrintModalJobId: null,
+      submittingAction: false,
       cloudOnline: false,
       session: null,
       authMode: 'login',
@@ -318,117 +409,19 @@
       galleryFilter: 'xray',
       doctorFilterId: 'all',
       selectedPatientId: null,
+      doctorPatientFilter: '',
       mobileMenuOpen: false,
       patientSearch: '',
+      patientPageLimit: 40,
+      financialsPageLimit: 40,
+      expensesPageLimit: 40,
       adminFilter: 'all',
       adminSearch: '',
+      adminPageLimit: 40,
       rxDraft: [],
       lastWaitingCount: -1,
       isReady: false
     };
-
-    function createSeedData() {
-      const today = todayISO();
-      const cid = 'clinic_demo_1';
-      const clinicMeta = {
-        id: cid,
-        name: 'عيادة النور التخصصية لطب الأسنان',
-        doctor: 'د. أحمد العيساوي',
-        phone: '07712345678',
-        whatsappPhone: '07712345678',
-        governorate: 'ديالى - بعقوبة',
-        email: 'doctor@mina-os.com',
-        password: '123456',
-        secretaryEmail: 'secretary@mina-os.com',
-        secretaryPassword: '123456',
-        status: 'trial',
-        createdAt: addDays(today, -2),
-        expiryDate: addDays(today, 12)
-      };
-
-      const clinicData = {
-        doctors: [
-          { id: 'doc-1', name: 'د. أحمد العيساوي', specialty: 'صاحب العيادة - تجميل وعلاج جذور', percentage: 100 },
-          { id: 'doc-2', name: 'د. سارة محمد', specialty: 'أخصائية تقويم الأسنان', percentage: 40 },
-          { id: 'doc-3', name: 'د. عمر خالد', specialty: 'زراعة وجراحة الفم', percentage: 45 }
-        ],
-        patients: [
-          {
-            id: 'pat-1',
-            name: 'مصطفى كريم الدليمي',
-            phone: '07701122334',
-            age: 32,
-            alerts: ['penicillin'],
-            notes: 'تغليف زركون للأسنان الأمامية',
-            totalCost: 225000,
-            paid: 175000,
-            payments: [
-              { id: 'pay-1', date: today, amount: 25000, type: 'consultation', doctorId: 'doc-1', note: 'كشفية وتشخيص' },
-              { id: 'pay-2', date: today, amount: 150000, type: 'treatment', doctorId: 'doc-1', note: 'دفعة تغليف زركون' }
-            ],
-            teeth: {
-              '16': { status: 'root_canal', cost: 150000, doctorId: 'doc-1', date: addDays(today, -3), note: 'حشوة جذر مكتملة' },
-              '24': { status: 'crown', cost: 200000, doctorId: 'doc-1', date: today, note: 'تغليف زركون ألماني A1' }
-            },
-            gallery: []
-          },
-          {
-            id: 'pat-2',
-            name: 'نور الهدى علي',
-            phone: '07809988776',
-            age: 25,
-            alerts: [],
-            notes: 'مراجعة تقويم شهري',
-            totalCost: 125000,
-            paid: 75000,
-            payments: [
-              { id: 'pay-3', date: today, amount: 25000, type: 'consultation', doctorId: 'doc-2', note: 'كشفية تقويم' },
-              { id: 'pay-4', date: today, amount: 50000, type: 'treatment', doctorId: 'doc-2', note: 'قسط شد تقويم' }
-            ],
-            teeth: {
-              '11': { status: 'ortho', cost: 100000, doctorId: 'doc-2', date: today, note: 'شد تقويم علوي' }
-            },
-            gallery: []
-          },
-          {
-            id: 'pat-3',
-            name: 'حسين عباس الشمري',
-            phone: '07725566778',
-            age: 46,
-            alerts: ['diabetes', 'hypertension'],
-            notes: 'التأكد من قياس السكر والضغط قبل البنج',
-            totalCost: 25000,
-            paid: 25000,
-            payments: [
-              { id: 'pay-5', date: today, amount: 25000, type: 'consultation', doctorId: 'doc-3', note: 'كشفية زراعة' }
-            ],
-            teeth: {},
-            gallery: []
-          }
-        ],
-        appointments: [
-          { id: 'apt-1', patientId: 'pat-1', patientName: 'مصطفى كريم الدليمي', phone: '07701122334', doctorId: 'doc-1', date: today, time: '04:00 م', consultationFee: 25000, consultationPaid: true, treatmentCostToday: 200000, note: 'تركيب زركون', status: 'completed' },
-          { id: 'apt-2', patientId: 'pat-2', patientName: 'نور الهدى علي', phone: '07809988776', doctorId: 'doc-2', date: today, time: '04:45 م', consultationFee: 25000, consultationPaid: true, treatmentCostToday: 100000, note: 'شد تقويم شهري', status: 'with_doctor' },
-          { id: 'apt-3', patientId: 'pat-3', patientName: 'حسين عباس الشمري', phone: '07725566778', doctorId: 'doc-3', date: today, time: '05:30 م', consultationFee: 25000, consultationPaid: true, treatmentCostToday: 0, note: 'استشارة زراعة سن', status: 'waiting' }
-        ],
-        expenses: [
-          { id: 'exp-1', date: today, category: 'مواد أسنان', amount: 45000, note: 'حشوات ضوئية وكمامات' },
-          { id: 'exp-2', date: addDays(today, -2), category: 'مختبر', amount: 60000, note: 'دفعة مختبر بغداد للزركون' }
-        ],
-        labs: [
-          { id: 'lab-1', patientName: 'مصطفى كريم الدليمي', labName: 'مختبر بغداد للزركون', caseType: 'تغليف زركون A1 (سن 24)', sentDate: addDays(today, -3), dueDate: today, cost: 45000, status: 'ready' },
-          { id: 'lab-2', patientName: 'حسين عباس الشمري', labName: 'مختبر دجلة الرقمي', caseType: 'تركيبة فوق الزرعة', sentDate: today, dueDate: addDays(today, 4), cost: 65000, status: 'in_progress' }
-        ],
-        inventory: [
-          { id: 'inv-1', name: 'إبر بنج موضعي (Lidocaine)', qty: 18, minQty: 20, unit: 'أمبولة' },
-          { id: 'inv-2', name: 'كفوف فحص طبية (Gloves)', qty: 6, minQty: 5, unit: 'علبة' },
-          { id: 'inv-3', name: 'حشوات ضوئية (Composite A2)', qty: 3, minQty: 4, unit: 'سرنجة' },
-          { id: 'inv-4', name: 'كمامات طبية', qty: 12, minQty: 5, unit: 'علبة' }
-        ]
-      };
-
-      return { clinicMeta, clinicData };
-    }
 
     function toArray(val) {
       if (!val) return [];
@@ -442,6 +435,8 @@
         doctors: toArray(d.doctors),
         patients: toArray(d.patients).map(p => ({
           ...p,
+          totalCost: sanitizeNumber(p.totalCost, 0),
+          paid: sanitizeNumber(p.paid, 0),
           alerts: toArray(p.alerts),
           payments: toArray(p.payments),
           gallery: toArray(p.gallery),
@@ -454,34 +449,77 @@
       };
     }
 
+    function createEmptyClinicData(doctorName) {
+      return normalizeClinicData({
+        doctors: doctorName ? [{ id: 'doc-' + Date.now(), name: doctorName, specialty: 'صاحب العيادة - طب الأسنان', percentage: 100 }] : [],
+        patients: [],
+        appointments: [],
+        expenses: [],
+        labs: [],
+        inventory: []
+      });
+    }
+
     // =========================================================================
-    // 5. REAL-TIME FIREBASE SYNC, PRINT QUEUE & LOCALSTORAGE CACHE LAYER
+    // 5. TENANT-ISOLATED FIREBASE SYNC, PRINT QUEUE & SCOPED CACHE LAYER
     // =========================================================================
+    function assertClinicAccess(clinicId) {
+      if (!clinicId || !state.session) return false;
+      if (state.session.role === 'superadmin') return true;
+      return state.session.clinicId === clinicId;
+    }
+
+    function assertSuperAdmin() {
+      return state.session?.role === 'superadmin';
+    }
+
+    function stripMetaCredentials(meta) {
+      if (!meta) return null;
+      const { password, secretaryPassword, ...safeMeta } = meta;
+      return safeMeta;
+    }
+
+    // Scoped cache: ONLY stores the active clinic's own operational data (never all clinics or credentials)
     function saveLocalCache() {
       try {
-        localStorage.setItem(CACHE_KEY, JSON.stringify({
-          clinicsMap: state.clinicsMap,
-          clinicDataMap: state.clinicDataMap,
-          printQueueMap: state.printQueueMap
-        }));
+        const activeCid = state.session?.clinicId;
+        if (!activeCid || state.session?.role === 'superadmin') {
+          localStorage.removeItem(CACHE_KEY);
+          return;
+        }
+        const safeMeta = stripMetaCredentials(state.clinicsMap[activeCid]);
+        const payload = {
+          clinicId: activeCid,
+          clinicMeta: safeMeta,
+          clinicData: state.clinicDataMap[activeCid] || null,
+          printQueue: state.printQueueMap[activeCid] || {}
+        };
+        localStorage.setItem(CACHE_KEY, JSON.stringify(payload));
       } catch (e) {}
     }
 
     function loadLocalCache() {
       try {
-        const raw = localStorage.getItem(CACHE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (parsed.clinicsMap) state.clinicsMap = parsed.clinicsMap;
-          if (parsed.clinicDataMap) {
-            Object.keys(parsed.clinicDataMap).forEach(k => {
-              state.clinicDataMap[k] = normalizeClinicData(parsed.clinicDataMap[k]);
-            });
-          }
-          if (parsed.printQueueMap) state.printQueueMap = parsed.printQueueMap;
-        }
         const savedSession = localStorage.getItem(SESSION_KEY);
         if (savedSession) state.session = JSON.parse(savedSession);
+
+        const raw = localStorage.getItem(CACHE_KEY);
+        if (raw && state.session?.clinicId) {
+          const parsed = JSON.parse(raw);
+          if (parsed.clinicId === state.session.clinicId) {
+            if (parsed.clinicMeta && !state.clinicsMap[parsed.clinicId]) {
+              state.clinicsMap[parsed.clinicId] = parsed.clinicMeta;
+            }
+            if (parsed.clinicData) {
+              state.clinicDataMap[parsed.clinicId] = normalizeClinicData(parsed.clinicData);
+            }
+            if (parsed.printQueue) {
+              state.printQueueMap[parsed.clinicId] = parsed.printQueue;
+            }
+          } else {
+            localStorage.removeItem(CACHE_KEY);
+          }
+        }
       } catch (e) {}
     }
 
@@ -493,59 +531,124 @@
       } catch (e) {}
     }
 
-    async function syncClinicMeta(clinicMeta) {
+    async function syncClinicMeta(clinicMeta, allowRegistration = false) {
+      if (!clinicMeta || !clinicMeta.id) return false;
+      if (!allowRegistration && !assertClinicAccess(clinicMeta.id)) {
+        showToast('غير مصرح بتعديل بيانات هذه العيادة', 'error');
+        return false;
+      }
       state.clinicsMap[clinicMeta.id] = clinicMeta;
       saveLocalCache();
       if (rtdb) {
         try {
           await rtdb.ref(`${DB_ROOT}/clinics/${clinicMeta.id}`).set(clinicMeta);
+          return true;
         } catch (err) {
           console.error('RTDB clinics sync error:', err);
-          showToast('تم الحفظ محلياً (تحقق من قواعد Firebase)', 'warning');
+          showToast('تم الحفظ محلياً (تحقق من الاتصال أو قواعد Firebase)', 'warning');
+          return false;
         }
       }
+      return true;
     }
 
-    async function syncClinicData(clinicId) {
+    async function syncClinicData(clinicId, allowRegistration = false) {
+      if (!allowRegistration && !assertClinicAccess(clinicId)) {
+        showToast('غير مصرح بالوصول لبيانات هذه العيادة', 'error');
+        return false;
+      }
       const data = normalizeClinicData(state.clinicDataMap[clinicId]);
       state.clinicDataMap[clinicId] = data;
       saveLocalCache();
       if (rtdb) {
         try {
           await rtdb.ref(`${DB_ROOT}/clinicData/${clinicId}`).set(data);
+          return true;
         } catch (err) {
           console.error('RTDB clinicData sync error:', err);
-          showToast('تم الحفظ محلياً (تحقق من قواعد Firebase)', 'warning');
+          showToast('تم الحفظ محلياً (تحقق من الاتصال أو قواعد Firebase)', 'warning');
+          return false;
         }
+      }
+      return true;
+    }
+
+    /**
+     * Granular multi-path sync: writes ONLY modified collections (e.g. ['appointments'])
+     * to prevent concurrent Doctor & Secretary edits from overwriting each other and to
+     * avoid re-uploading large gallery arrays on routine actions.
+     */
+    async function syncClinicSubPath(clinicId, keys = []) {
+      if (!assertClinicAccess(clinicId)) {
+        showToast('غير مصرح بالوصول لبيانات هذه العيادة', 'error');
+        return false;
+      }
+      const data = normalizeClinicData(state.clinicDataMap[clinicId]);
+      state.clinicDataMap[clinicId] = data;
+      saveLocalCache();
+      if (!rtdb) return true;
+      if (!Array.isArray(keys) || keys.length === 0) {
+        return syncClinicData(clinicId);
+      }
+      try {
+        const updates = {};
+        keys.forEach(k => {
+          if (Object.prototype.hasOwnProperty.call(data, k)) {
+            updates[k] = data[k];
+          }
+        });
+        await rtdb.ref(`${DB_ROOT}/clinicData/${clinicId}`).update(updates);
+        return true;
+      } catch (err) {
+        console.error('RTDB clinicData sub-path sync error:', err);
+        showToast('تم الحفظ محلياً (تحقق من الاتصال أو قواعد Firebase)', 'warning');
+        return false;
       }
     }
 
     async function deleteClinicEverywhere(clinicId) {
+      if (!assertSuperAdmin()) {
+        showToast('هذا الإجراء متاح للإدارة العليا فقط', 'error');
+        return false;
+      }
       delete state.clinicsMap[clinicId];
       delete state.clinicDataMap[clinicId];
       delete state.printQueueMap[clinicId];
       saveLocalCache();
       if (rtdb) {
         try {
-          await rtdb.ref(`${DB_ROOT}/clinics/${clinicId}`).remove();
-          await rtdb.ref(`${DB_ROOT}/clinicData/${clinicId}`).remove();
-          await rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}`).remove();
-        } catch (err) {}
+          await Promise.all([
+            rtdb.ref(`${DB_ROOT}/clinics/${clinicId}`).remove(),
+            rtdb.ref(`${DB_ROOT}/clinicData/${clinicId}`).remove(),
+            rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}`).remove()
+          ]);
+          return true;
+        } catch (err) {
+          console.error('RTDB delete clinic error:', err);
+          return false;
+        }
       }
+      return true;
     }
 
     function getPendingPrintJobs(clinicId) {
+      if (!assertClinicAccess(clinicId)) return [];
       const map = state.printQueueMap[clinicId] || {};
       return Object.values(map)
-        .filter(j => j && j.status === 'pending')
+        .filter(j => j && j.status === 'pending' && !state.printingJobIds.has(j.id))
         .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
     }
 
     async function enqueuePrintJob(clinicId, jobPayload) {
+      if (!assertClinicAccess(clinicId)) {
+        showToast('غير مصرح بإرسال طباعة لهذه العيادة', 'error');
+        return null;
+      }
       const jobId = 'pj_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
       const job = {
         ...jobPayload,
         id: jobId,
+        clinicId,
         status: 'pending',
         createdAt: Date.now()
       };
@@ -564,7 +667,55 @@
       return job;
     }
 
+    /**
+     * Atomically claims a pending print job via Firebase transaction so two Secretary
+     * tabs or a rapid double-click can NEVER print the same receipt twice.
+     */
+    async function claimPrintJobForPrinting(clinicId, jobId) {
+      if (!assertClinicAccess(clinicId)) return false;
+      if (state.printingJobIds.has(jobId)) return false;
+      state.printingJobIds.add(jobId);
+
+      const localJob = state.printQueueMap[clinicId]?.[jobId];
+      if (!localJob || localJob.status !== 'pending') {
+        state.printingJobIds.delete(jobId);
+        return false;
+      }
+
+      if (!rtdb) {
+        localJob.status = 'printing';
+        return true;
+      }
+
+      try {
+        const ref = rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}/${jobId}`);
+        const tx = await ref.transaction((current) => {
+          if (!current || current.status !== 'pending') return; // abort transaction
+          return {
+            ...current,
+            status: 'printing',
+            claimedBy: CLIENT_TAB_ID,
+            claimedAt: Date.now()
+          };
+        });
+        if (!tx.committed) {
+          state.printingJobIds.delete(jobId);
+          return false;
+        }
+        if (state.printQueueMap[clinicId]?.[jobId]) {
+          state.printQueueMap[clinicId][jobId].status = 'printing';
+        }
+        return true;
+      } catch (err) {
+        console.error('RTDB printQueue claim transaction error:', err);
+        // Safe local lock fallback if offline
+        localJob.status = 'printing';
+        return true;
+      }
+    }
+
     async function markPrintJobPrinted(clinicId, jobId) {
+      if (!assertClinicAccess(clinicId)) return;
       const printedAt = Date.now();
       if (state.printQueueMap[clinicId] && state.printQueueMap[clinicId][jobId]) {
         state.printQueueMap[clinicId][jobId].status = 'printed';
@@ -582,6 +733,7 @@
           console.error('RTDB printQueue update error:', err);
         }
       }
+      state.printingJobIds.delete(jobId);
     }
 
     function checkAndShowPendingPrintJob(clinicId) {
@@ -596,6 +748,13 @@
           closeModal();
         }
         return;
+      }
+
+      // Prune seenPrintJobIds if it grows large over long sessions
+      const seenKeys = Object.keys(state.seenPrintJobIds);
+      if (seenKeys.length > 200) {
+        const pendingSet = new Set(pendingJobs.map(j => j.id));
+        seenKeys.forEach(k => { if (!pendingSet.has(k)) delete state.seenPrintJobIds[k]; });
       }
 
       let hasBrandNewJob = false;
@@ -620,34 +779,90 @@
       }
     }
 
+    function detachClinicListeners() {
+      try {
+        if (state.activeListenerRef && state.activeListenerCb) {
+          state.activeListenerRef.off('value', state.activeListenerCb);
+        }
+      } catch (_) {}
+      state.activeListenerRef = null;
+      state.activeListenerCb = null;
+      state.activeListenerId = null;
+
+      try {
+        if (state.activePrintListenerRef && state.activePrintListenerCb) {
+          state.activePrintListenerRef.off('value', state.activePrintListenerCb);
+        }
+      } catch (_) {}
+      state.activePrintListenerRef = null;
+      state.activePrintListenerCb = null;
+      state.activePrintListenerId = null;
+    }
+
+    function detachAllListeners() {
+      detachClinicListeners();
+      try {
+        if (state.connectedRef && state.connectedCb) state.connectedRef.off('value', state.connectedCb);
+        if (state.clinicsRef && state.clinicsCb) state.clinicsRef.off('value', state.clinicsCb);
+        if (state.adminRef && state.adminCb) state.adminRef.off('value', state.adminCb);
+      } catch (_) {}
+      state.connectedRef = null; state.connectedCb = null;
+      state.clinicsRef = null; state.clinicsCb = null;
+      state.adminRef = null; state.adminCb = null;
+    }
+
     function attachPrintQueueListener(clinicId) {
-      if (!rtdb || !clinicId || state.activePrintListenerId === clinicId) return;
-      if (state.activePrintListenerId) {
-        rtdb.ref(`${DB_ROOT}/printQueue/${state.activePrintListenerId}`).off();
+      if (!rtdb || !clinicId || !assertClinicAccess(clinicId) || state.activePrintListenerId === clinicId) return;
+      if (state.activePrintListenerRef && state.activePrintListenerCb) {
+        state.activePrintListenerRef.off('value', state.activePrintListenerCb);
       }
       state.activePrintListenerId = clinicId;
 
-      rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}`).on('value', (snap) => {
-        state.printQueueMap[clinicId] = snap.val() || {};
+      const handleSnap = (snap) => {
+        if (state.session?.clinicId !== clinicId) return;
+        const val = snap.val() || {};
+        // Keep only pending jobs in active memory map for low footprint
+        const pendingOnly = {};
+        Object.entries(val).forEach(([k, v]) => {
+          if (v && v.status === 'pending') pendingOnly[k] = v;
+        });
+        state.printQueueMap[clinicId] = pendingOnly;
         saveLocalCache();
         if (state.session?.role === 'secretary') {
           checkAndShowPendingPrintJob(clinicId);
           render();
         }
-      }, (err) => {
-        console.error('RTDB printQueue listener error:', err);
+      };
+
+      // Query ONLY pending jobs (requires .indexOn: ["status"] in RTDB rules; falls back safely if index not deployed yet)
+      const queryRef = rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}`).orderByChild('status').equalTo('pending');
+      state.activePrintListenerRef = queryRef;
+      state.activePrintListenerCb = handleSnap;
+
+      queryRef.on('value', handleSnap, (err) => {
+        console.warn('RTDB indexed printQueue listener fallback:', err?.message || err);
+        try { queryRef.off('value', handleSnap); } catch (_) {}
+        if (state.activePrintListenerId !== clinicId) return;
+        const fallbackRef = rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}`);
+        state.activePrintListenerRef = fallbackRef;
+        state.activePrintListenerCb = handleSnap;
+        fallbackRef.on('value', handleSnap, (err2) => {
+          console.error('RTDB printQueue listener error:', err2);
+        });
       });
     }
 
     function attachClinicDataListener(clinicId) {
-      if (!rtdb || !clinicId || state.activeListenerId === clinicId) return;
-      if (state.activeListenerId) {
-        rtdb.ref(`${DB_ROOT}/clinicData/${state.activeListenerId}`).off();
+      if (!rtdb || !clinicId || !assertClinicAccess(clinicId) || state.activeListenerId === clinicId) return;
+      if (state.activeListenerRef && state.activeListenerCb) {
+        state.activeListenerRef.off('value', state.activeListenerCb);
       }
       state.activeListenerId = clinicId;
       state.lastWaitingCount = -1;
 
-      rtdb.ref(`${DB_ROOT}/clinicData/${clinicId}`).on('value', (snap) => {
+      const ref = rtdb.ref(`${DB_ROOT}/clinicData/${clinicId}`);
+      const cb = (snap) => {
+        if (state.session?.clinicId !== clinicId) return;
         const val = snap.val();
         if (!val) return;
         const normalized = normalizeClinicData(val);
@@ -664,11 +879,24 @@
         state.clinicDataMap[clinicId] = normalized;
         saveLocalCache();
         render();
+      };
+
+      state.activeListenerRef = ref;
+      state.activeListenerCb = cb;
+      ref.on('value', cb, (err) => {
+        console.error('RTDB clinicData listener error:', err);
+        showToast('تعذر مزامنة بيانات العيادة مع السحابة', 'warning');
       });
     }
 
     function switchRole(role, clinicId) {
+      if (!state.session || state.session.clinicId !== clinicId) {
+        showToast('غير مصرح بهذا التبديل', 'error');
+        return;
+      }
+      if (role !== 'doctor' && role !== 'secretary') return;
       state.activePrintModalJobId = null;
+      state.lastWaitingCount = -1;
       closeModal();
       saveSession({ role, clinicId });
       attachClinicDataListener(clinicId);
@@ -679,16 +907,49 @@
       }
     }
 
+    function promptSwitchToDoctorModal(clinicId) {
+      if (!state.session || state.session.clinicId !== clinicId) return;
+      openModal(`
+        <form onsubmit="confirmSwitchToDoctor(event, '${escapeAttr(clinicId)}')" class="p-6 space-y-4">
+          <div class="flex justify-between items-center border-b pb-3">
+            <h3 class="font-bold text-slate-900 text-sm sm:text-base">التحقق للانتقال لشاشة الطبيب</h3>
+            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700">✕</button>
+          </div>
+          <p class="text-xs text-slate-600">حمايةً للبيانات المالية والإعدادات، أدخل كلمة مرور حساب الطبيب للمتابعة:</p>
+          <input id="switch-doc-pass" type="password" required dir="ltr" placeholder="كلمة مرور الطبيب" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:border-teal-500 outline-none text-sm font-en text-right" />
+          <button type="submit" class="w-full py-2.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-sm">تأكيد والدخول لشاشة الطبيب</button>
+        </form>
+      `);
+      setTimeout(() => { document.getElementById('switch-doc-pass')?.focus(); }, 60);
+    }
+
+    async function confirmSwitchToDoctor(e, clinicId) {
+      e.preventDefault();
+      try {
+        const clinic = state.clinicsMap[clinicId];
+        const pass = document.getElementById('switch-doc-pass')?.value || '';
+        if (!clinic) {
+          showToast('تعذر العثور على بيانات العيادة', 'error');
+          return;
+        }
+        const ok = await verifySecret(pass, clinic.password);
+        if (!ok) {
+          showToast('كلمة مرور الطبيب غير صحيحة', 'error');
+          return;
+        }
+        switchRole('doctor', clinicId);
+        showToast('تم الانتقال لشاشة الطبيب بنجاح', 'success');
+      } catch (err) {
+        console.error('Switch to doctor error:', err);
+        showToast('حدث خطأ أثناء التحقق', 'error');
+      }
+    }
+
     function initRealtimeDatabase() {
+      detachAllListeners();
       loadLocalCache();
 
       if (!rtdb) {
-        if (Object.keys(state.clinicsMap).length === 0) {
-          const seed = createSeedData();
-          state.clinicsMap[seed.clinicMeta.id] = seed.clinicMeta;
-          state.clinicDataMap[seed.clinicMeta.id] = seed.clinicData;
-          saveLocalCache();
-        }
         state.isReady = true;
         render();
         if (state.session?.role === 'secretary' && state.session?.clinicId) {
@@ -697,54 +958,94 @@
         return;
       }
 
-      rtdb.ref('.info/connected').on('value', (snap) => {
+      const connRef = rtdb.ref('.info/connected');
+      const connCb = (snap) => {
         state.cloudOnline = snap.val() === true;
         if (state.isReady) render();
-      });
+      };
+      state.connectedRef = connRef;
+      state.connectedCb = connCb;
+      connRef.on('value', connCb);
 
-      rtdb.ref(`${DB_ROOT}/clinics`).on('value', async (snap) => {
+      const adminRef = rtdb.ref(`${DB_ROOT}/admins/superadmin/passwordHash`);
+      const adminCb = (snap) => {
         const val = snap.val();
-        if (!val || Object.keys(val).length === 0) {
-          const seed = createSeedData();
-          state.clinicsMap[seed.clinicMeta.id] = seed.clinicMeta;
-          state.clinicDataMap[seed.clinicMeta.id] = seed.clinicData;
-          saveLocalCache();
-          try {
-            await rtdb.ref(`${DB_ROOT}/admins/superadmin`).set({ email: SUPER_ADMIN_EMAIL, createdAt: todayISO() });
-            await rtdb.ref(`${DB_ROOT}/clinics/${seed.clinicMeta.id}`).set(seed.clinicMeta);
-            await rtdb.ref(`${DB_ROOT}/clinicData/${seed.clinicMeta.id}`).set(seed.clinicData);
-          } catch (e) {
-            console.warn('Seed write warning:', e);
+        if (typeof val === 'string' && val.startsWith('sha256:')) {
+          state.superAdminHash = val;
+        }
+      };
+      state.adminRef = adminRef;
+      state.adminCb = adminCb;
+      adminRef.on('value', adminCb, () => {});
+
+      const clinicsRef = rtdb.ref(`${DB_ROOT}/clinics`);
+      const clinicsCb = async (snap) => {
+        try {
+          const val = snap.val();
+          if (!val || Object.keys(val).length === 0) {
+            state.clinicsMap = {};
+            saveLocalCache();
+            try {
+              await rtdb.ref(`${DB_ROOT}/admins/superadmin`).update({ email: SUPER_ADMIN_EMAIL, createdAt: todayISO() });
+            } catch (e) {
+              console.warn('Admin init warning:', e);
+            }
+          } else {
+            state.clinicsMap = val;
+            saveLocalCache();
           }
-        } else {
-          state.clinicsMap = val;
-          saveLocalCache();
-        }
 
-        if (state.session?.clinicId) {
-          attachClinicDataListener(state.session.clinicId);
-          attachPrintQueueListener(state.session.clinicId);
+          if (state.session?.clinicId) {
+            if (!state.clinicsMap[state.session.clinicId]) {
+              // Active clinic was deleted remotely -> force clean logout
+              logout();
+              showToast('تم إنهاء الجلسة لعدم توفر حساب العيادة', 'warning');
+              return;
+            }
+            attachClinicDataListener(state.session.clinicId);
+            attachPrintQueueListener(state.session.clinicId);
+          }
+        } catch (err) {
+          console.error('RTDB clinics callback error:', err);
+        } finally {
+          state.isReady = true;
+          render();
         }
-
-        state.isReady = true;
-        render();
-      }, (err) => {
+      };
+      state.clinicsRef = clinicsRef;
+      state.clinicsCb = clinicsCb;
+      clinicsRef.on('value', clinicsCb, (err) => {
         console.error('RTDB clinics listener error:', err);
-        if (Object.keys(state.clinicsMap).length === 0) {
-          const seed = createSeedData();
-          state.clinicsMap[seed.clinicMeta.id] = seed.clinicMeta;
-          state.clinicDataMap[seed.clinicMeta.id] = seed.clinicData;
-        }
         state.isReady = true;
         render();
       });
     }
 
     // =========================================================================
-    // 6. UI UTILITIES: TOAST, MODAL, CLIPBOARD, IMAGE COMPRESSION & PWA
+    // 6. UI UTILITIES: TOAST, MODAL, CLIPBOARD, SEARCH DEBOUNCE & PWA
     // =========================================================================
+    let searchDebounceTimer = null;
+    function handleSearchInput(stateField, value, inputId) {
+      state[stateField] = value;
+      if (stateField === 'patientSearch') state.patientPageLimit = 40;
+      if (stateField === 'adminSearch') state.adminPageLimit = 40;
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => {
+        const active = document.getElementById(inputId);
+        const start = active ? active.selectionStart : value.length;
+        const end = active ? active.selectionEnd : value.length;
+        render();
+        const next = document.getElementById(inputId);
+        if (next) {
+          next.focus();
+          try { next.setSelectionRange(start, end); } catch (_) {}
+        }
+      }, 120);
+    }
+
     function showToast(message, type = 'info') {
       const container = document.getElementById('toast-container');
+      if (!container) return;
       const colors = {
         success: 'bg-emerald-600 text-white',
         error: 'bg-rose-600 text-white',
@@ -760,6 +1061,7 @@
 
     function openModal(html) {
       const root = document.getElementById('modal-root');
+      if (!root) return;
       root.innerHTML = `<div class="bg-white rounded-2xl shadow-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto fade-in">${html}</div>`;
       root.classList.remove('hidden');
       root.classList.add('flex');
@@ -767,6 +1069,7 @@
 
     function closeModal() {
       const root = document.getElementById('modal-root');
+      if (!root) return;
       root.classList.add('hidden');
       root.classList.remove('flex');
       root.innerHTML = '';
@@ -777,7 +1080,14 @@
       if (e.target.id === 'modal-root') closeModal();
     });
 
-    function copyTextToClipboard(text, msg = 'تم النسخ بنجاح') {
+    async function copyTextToClipboard(text, msg = 'تم النسخ بنجاح') {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          showToast(msg, 'success');
+          return;
+        }
+      } catch (_) {}
       const ta = document.createElement('textarea');
       ta.value = text;
       ta.style.position = 'fixed';
@@ -900,7 +1210,7 @@
               <p class="text-sm text-slate-400 mt-2">عيادة: <strong class="text-white">${escapeHTML(clinicMeta.name)}</strong></p>
               <p class="text-xs text-slate-400 mt-1">قيمة الاشتراك الشهري: <strong class="text-teal-400">100,000 د.ع / 30 يوم</strong></p>
             </div>
-            <a href="https://wa.me/${SUPPORT_PHONE}?text=${encodeURIComponent(waMsg)}" target="_blank" class="w-full py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl transition flex items-center justify-center gap-2 text-sm shadow-lg">
+            <a href="https://wa.me/${SUPPORT_PHONE}?text=${encodeURIComponent(waMsg)}" target="_blank" rel="noopener noreferrer" class="w-full py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl transition flex items-center justify-center gap-2 text-sm shadow-lg">
               <i class="fa-brands fa-whatsapp text-lg"></i>
               <span>تواصل عبر واتساب للتجديد الفوري</span>
             </a>
@@ -913,12 +1223,16 @@
     function getTodayStats(clinicMeta, cData, doctorFilterId = 'all') {
       const today = todayISO();
       const apts = cData.appointments.filter(a => a.date === today && (doctorFilterId === 'all' || a.doctorId === doctorFilterId));
+      const doctorById = new Map(cData.doctors.map(d => [d.id, d]));
+      const patientById = new Map(cData.patients.map(p => [p.id, p]));
       let totalBilledToday = 0;
       let totalCashToday = 0;
+      let waitingCount = 0;
+      let completedCount = 0;
 
       const rows = apts.map(a => {
-        const docObj = cData.doctors.find(d => d.id === a.doctorId);
-        const pat = cData.patients.find(p => p.id === a.patientId);
+        const docObj = doctorById.get(a.doctorId);
+        const pat = patientById.get(a.patientId);
         const consultFee = sanitizeNumber(a.consultationFee);
         const treatCost = sanitizeNumber(a.treatmentCostToday);
         const billed = consultFee + treatCost;
@@ -930,6 +1244,8 @@
         const remainingToday = Math.max(0, billed - paidToday);
         totalBilledToday += billed;
         totalCashToday += paidToday;
+        if (a.status === 'waiting') waitingCount++;
+        else if (a.status === 'completed') completedCount++;
 
         return {
           apt: a,
@@ -940,7 +1256,8 @@
           treatCost,
           paidToday,
           remainingToday,
-          status: a.status
+          status: a.status,
+          hasAlerts: (pat?.alerts || []).length > 0
         };
       });
 
@@ -948,8 +1265,8 @@
         today,
         rows,
         totalCount: rows.length,
-        waitingCount: rows.filter(r => r.status === 'waiting').length,
-        completedCount: rows.filter(r => r.status === 'completed').length,
+        waitingCount,
+        completedCount,
         totalBilledToday,
         totalCashToday,
         totalRemainingToday: Math.max(0, totalBilledToday - totalCashToday)
@@ -1119,7 +1436,7 @@
             </div>
           </div>
 
-          <button type="button" onclick="executeSecretaryPrintJob('${job.id}')" class="w-full py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl shadow-md shadow-teal-600/20 transition flex items-center justify-center gap-2 text-sm">
+          <button id="sec-print-now-btn" type="button" onclick="executeSecretaryPrintJob('${escapeAttr(job.id)}')" class="w-full py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl shadow-md shadow-teal-600/20 transition flex items-center justify-center gap-2 text-sm">
             <i class="fa-solid fa-print"></i>
             <span>طباعة الآن</span>
           </button>
@@ -1128,51 +1445,93 @@
     }
 
     async function executeSecretaryPrintJob(jobId) {
-      const clinic = getActiveClinicMeta();
-      if (!clinic) return;
-      const job = state.printQueueMap[clinic.id]?.[jobId];
-      if (!job) {
-        closeModal();
-        render();
-        return;
-      }
+      try {
+        if (state.session?.role !== 'secretary') return;
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const job = state.printQueueMap[clinic.id]?.[jobId];
+        if (!job || job.status !== 'pending') {
+          closeModal();
+          render();
+          return;
+        }
 
-      document.getElementById('print-area').innerHTML = buildThermalPrintJobHTML(clinic, job);
-      window.print();
+        const btn = document.getElementById('sec-print-now-btn');
+        if (btn) {
+          btn.disabled = true;
+          btn.classList.add('opacity-60', 'cursor-not-allowed');
+        }
 
-      await markPrintJobPrinted(clinic.id, jobId);
-      closeModal();
-      showToast('تمت الطباعة وتحويل الطلب إلى مكتمل ✅', 'success');
-      render();
+        const claimed = await claimPrintJobForPrinting(clinic.id, jobId);
+        if (!claimed) {
+          closeModal();
+          showToast('تمت طباعة هذا الطلب مسبقاً من جهاز آخر', 'info');
+          render();
+          return;
+        }
 
-      const remainingPending = getPendingPrintJobs(clinic.id);
-      if (remainingPending.length > 0) {
-        setTimeout(() => checkAndShowPendingPrintJob(clinic.id), 250);
+        const printArea = document.getElementById('print-area');
+        if (printArea) {
+          printArea.innerHTML = buildThermalPrintJobHTML(clinic, job);
+        }
+
+        // Immediately mark as printed after print dialog completes (with synchronous + afterprint safeguard)
+        let finalized = false;
+        const finalizePrint = async () => {
+          if (finalized) return;
+          finalized = true;
+          await markPrintJobPrinted(clinic.id, jobId);
+          closeModal();
+          showToast('تمت الطباعة وتحويل الطلب إلى مكتمل ✅', 'success');
+          render();
+          const remainingPending = getPendingPrintJobs(clinic.id);
+          if (remainingPending.length > 0) {
+            setTimeout(() => checkAndShowPendingPrintJob(clinic.id), 250);
+          }
+        };
+
+        window.addEventListener('afterprint', finalizePrint, { once: true });
+        window.print();
+        await finalizePrint();
+      } catch (err) {
+        console.error('executeSecretaryPrintJob error:', err);
+        state.printingJobIds.delete(jobId);
+        showToast('حدث خطأ أثناء الطباعة، يرجى المحاولة مرة أخرى', 'error');
       }
     }
 
     async function sendRxToSecretaryPrintQueue(patientId) {
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      const p = cData.patients.find(x => x.id === patientId);
-      if (!p || state.rxDraft.length === 0) {
-        showToast('أضف دواءً واحداً على الأقل للوصفة أولاً', 'warning');
-        return;
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const p = cData.patients.find(x => x.id === patientId);
+        if (!p || state.rxDraft.length === 0) {
+          showToast('أضف دواءً واحداً على الأقل للوصفة أولاً', 'warning');
+          return;
+        }
+
+        await enqueuePrintJob(clinic.id, {
+          type: 'prescription',
+          typeLabel: 'وصفة طبية',
+          patientId: p.id,
+          patientName: p.name,
+          patientPhone: p.phone || '',
+          doctorName: clinic.doctor,
+          drugs: state.rxDraft.map(d => ({ name: d.name, dose: d.dose })),
+          date: todayISO(),
+          time: new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' })
+        });
+
+        showToast('تم إرسال الوصفة الطبية للطباعة عند السكرتير فوراً ✅', 'success');
+      } catch (err) {
+        console.error('sendRxToSecretaryPrintQueue error:', err);
+        showToast('تعذر إرسال الوصفة للطباعة', 'error');
+      } finally {
+        setTimeout(() => { state.submittingAction = false; }, 400);
       }
-
-      await enqueuePrintJob(clinic.id, {
-        type: 'prescription',
-        typeLabel: 'وصفة طبية',
-        patientId: p.id,
-        patientName: p.name,
-        patientPhone: p.phone || '',
-        doctorName: clinic.doctor,
-        drugs: state.rxDraft.map(d => ({ name: d.name, dose: d.dose })),
-        date: todayISO(),
-        time: new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' })
-      });
-
-      showToast('تم إرسال الوصفة الطبية للطباعة عند السكرتير فوراً ✅', 'success');
     }
 
     // =========================================================================
@@ -1243,7 +1602,7 @@
                 <form onsubmit="handleClinicLogin(event)" class="space-y-4">
                   <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1.5">البريد الإلكتروني (للطبيب أو السكرتير)</label>
-                    <input id="login-email" type="email" required dir="ltr" placeholder="doctor@mina-os.com" class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 outline-none text-sm font-en text-right" />
+                    <input id="login-email" type="email" required dir="ltr" placeholder="email@clinic.iq" class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 outline-none text-sm font-en text-right" />
                   </div>
                   <div>
                     <label class="block text-xs font-bold text-slate-700 mb-1.5">كلمة المرور</label>
@@ -1256,20 +1615,6 @@
                   <i class="fa-solid fa-sparkles text-amber-300"></i>
                   <span>ابدأ تجربتك المجانية لمدة 14 يوم اضغط هنا</span>
                 </button>
-
-                <div class="mt-5 pt-4 border-t border-slate-100">
-                  <div class="text-center text-[11px] text-slate-400 font-semibold mb-2.5">دخول تجريبي فوري لاختبار التزامن</div>
-                  <div class="grid grid-cols-2 gap-2">
-                    <button onclick="quickDemoLogin('doctor')" class="py-2.5 px-3 bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5">
-                      <i class="fa-solid fa-user-doctor"></i>
-                      <span>دخول تجريبي: طبيب</span>
-                    </button>
-                    <button onclick="quickDemoLogin('secretary')" class="py-2.5 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5">
-                      <i class="fa-solid fa-headset"></i>
-                      <span>دخول تجريبي: سكرتير</span>
-                    </button>
-                  </div>
-                </div>
               ` : `
                 <form onsubmit="handleClinicRegister(event)" class="space-y-3">
                   <div>
@@ -1316,7 +1661,7 @@
           <footer class="w-full border-t border-slate-200/80 bg-white py-4 px-4 text-center text-xs text-slate-500">
             <div class="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
               <div>تطوير: <strong class="text-slate-800">${COMPANY_NAME}</strong> — ${COMPANY_ADDRESS}</div>
-              <a href="https://wa.me/${SUPPORT_PHONE}" target="_blank" class="text-teal-700 font-bold hover:underline flex items-center gap-1.5">
+              <a href="https://wa.me/${SUPPORT_PHONE}" target="_blank" rel="noopener noreferrer" class="text-teal-700 font-bold hover:underline flex items-center gap-1.5">
                 <i class="fa-brands fa-whatsapp text-emerald-600"></i>
                 <span>هاتف وواتساب الدعم: <span class="font-num">${SUPPORT_DISPLAY}</span></span>
               </a>
@@ -1335,137 +1680,169 @@
       }, 60);
     }
 
-    function quickDemoLogin(role) {
-      const clinics = Object.values(state.clinicsMap);
-      const demo = clinics.find(c => c.id === 'clinic_demo_1') || clinics[0];
-      if (!demo) return showToast('لا توجد عيادة تجريبية حالياً', 'error');
-      saveSession({ role, clinicId: demo.id });
-      attachClinicDataListener(demo.id);
-      attachPrintQueueListener(demo.id);
-      showToast(role === 'doctor' ? 'تم الدخول إلى واجهة الطبيب التجريبية' : 'تم الدخول إلى واجهة السكرتير التجريبية', 'success');
-      render();
-      if (role === 'secretary') {
-        setTimeout(() => checkAndShowPendingPrintJob(demo.id), 120);
-      }
-    }
-
-    function handleClinicLogin(e) {
+    async function handleClinicLogin(e) {
       e.preventDefault();
-      const email = document.getElementById('login-email').value.trim().toLowerCase();
-      const pass = document.getElementById('login-pass').value;
+      try {
+        const email = (document.getElementById('login-email')?.value || '').trim().toLowerCase();
+        const pass = document.getElementById('login-pass')?.value || '';
 
-      if (email === SUPER_ADMIN_EMAIL && pass === SUPER_ADMIN_PASS) {
-        saveSession({ role: 'superadmin' });
-        showToast('أهلاً بك في لوحة الإدارة العليا', 'success');
-        render();
-        return;
+        if (email === SUPER_ADMIN_EMAIL && await verifySecret(pass, state.superAdminHash)) {
+          detachClinicListeners();
+          saveSession({ role: 'superadmin' });
+          showToast('أهلاً بك في لوحة الإدارة العليا', 'success');
+          render();
+          return;
+        }
+
+        const clinics = Object.values(state.clinicsMap);
+        for (const c of clinics) {
+          if ((c.email || '').toLowerCase() === email && await verifySecret(pass, c.password)) {
+            detachClinicListeners();
+            state.clinicDataMap = {};
+            state.printQueueMap = {};
+            state.seenPrintJobIds = {};
+            state.printingJobIds.clear();
+            state.rxDraft = [];
+            state.selectedPatientId = null;
+            saveSession({ role: 'doctor', clinicId: c.id });
+            attachClinicDataListener(c.id);
+            attachPrintQueueListener(c.id);
+            showToast(`أهلاً بك ${c.doctor}`, 'success');
+            render();
+            return;
+          }
+        }
+
+        for (const c of clinics) {
+          if ((c.secretaryEmail || '').toLowerCase() === email && await verifySecret(pass, c.secretaryPassword)) {
+            detachClinicListeners();
+            state.clinicDataMap = {};
+            state.printQueueMap = {};
+            state.seenPrintJobIds = {};
+            state.printingJobIds.clear();
+            state.rxDraft = [];
+            state.selectedPatientId = null;
+            saveSession({ role: 'secretary', clinicId: c.id });
+            attachClinicDataListener(c.id);
+            attachPrintQueueListener(c.id);
+            showToast(`تم تسجيل الدخول لواجهة السكرتير — ${c.name}`, 'success');
+            render();
+            setTimeout(() => checkAndShowPendingPrintJob(c.id), 120);
+            return;
+          }
+        }
+
+        showToast('البريد الإلكتروني أو كلمة المرور غير صحيحة', 'error');
+      } catch (err) {
+        console.error('handleClinicLogin error:', err);
+        showToast('حدث خطأ أثناء تسجيل الدخول', 'error');
       }
-
-      const clinics = Object.values(state.clinicsMap);
-      const docClinic = clinics.find(c => (c.email || '').toLowerCase() === email && c.password === pass);
-      if (docClinic) {
-        saveSession({ role: 'doctor', clinicId: docClinic.id });
-        attachClinicDataListener(docClinic.id);
-        attachPrintQueueListener(docClinic.id);
-        showToast(`أهلاً بك ${docClinic.doctor}`, 'success');
-        render();
-        return;
-      }
-
-      const secClinic = clinics.find(c => (c.secretaryEmail || '').toLowerCase() === email && c.secretaryPassword === pass);
-      if (secClinic) {
-        saveSession({ role: 'secretary', clinicId: secClinic.id });
-        attachClinicDataListener(secClinic.id);
-        attachPrintQueueListener(secClinic.id);
-        showToast(`تم تسجيل الدخول لواجهة السكرتير — ${secClinic.name}`, 'success');
-        render();
-        setTimeout(() => checkAndShowPendingPrintJob(secClinic.id), 120);
-        return;
-      }
-
-      showToast('البريد الإلكتروني أو كلمة المرور غير صحيحة', 'error');
     }
 
     async function handleClinicRegister(e) {
       e.preventDefault();
-      const name = document.getElementById('reg-clinic-name').value.trim();
-      const doctor = document.getElementById('reg-doctor').value.trim();
-      const governorate = document.getElementById('reg-gov').value.trim();
-      const phone = sanitizePhone(document.getElementById('reg-phone').value);
-      const email = document.getElementById('reg-email').value.trim().toLowerCase();
-      const secretaryEmail = document.getElementById('reg-sec-email').value.trim().toLowerCase();
-      const password = document.getElementById('reg-pass').value;
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const name = (document.getElementById('reg-clinic-name')?.value || '').trim();
+        const doctor = (document.getElementById('reg-doctor')?.value || '').trim();
+        const governorate = (document.getElementById('reg-gov')?.value || '').trim();
+        const phone = sanitizePhone(document.getElementById('reg-phone')?.value || '');
+        const email = (document.getElementById('reg-email')?.value || '').trim().toLowerCase();
+        const secretaryEmail = (document.getElementById('reg-sec-email')?.value || '').trim().toLowerCase();
+        const password = document.getElementById('reg-pass')?.value || '';
 
-      const clinics = Object.values(state.clinicsMap);
-      if (clinics.some(c => (c.email || '').toLowerCase() === email || (c.secretaryEmail || '').toLowerCase() === secretaryEmail)) {
-        showToast('هذا البريد الإلكتروني مسجل مسبقاً', 'error');
-        return;
+        if (!name || !doctor || !email || !secretaryEmail || password.length < 6) {
+          showToast('يرجى إكمال جميع الحقول المطلوبة بشكل صحيح', 'warning');
+          return;
+        }
+        if (email === secretaryEmail) {
+          showToast('يجب أن يكون بريد الطبيب مختلفاً عن بريد السكرتير', 'error');
+          return;
+        }
+
+        const clinics = Object.values(state.clinicsMap);
+        const isDuplicate = clinics.some(c => {
+          const docEm = (c.email || '').toLowerCase();
+          const secEm = (c.secretaryEmail || '').toLowerCase();
+          return docEm === email || secEm === email || docEm === secretaryEmail || secEm === secretaryEmail;
+        });
+        if (isDuplicate) {
+          showToast('هذا البريد الإلكتروني مسجل مسبقاً', 'error');
+          return;
+        }
+
+        const hashedPassword = await hashSecret(password);
+        const today = todayISO();
+        const cid = 'clinic_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5);
+        const newMeta = {
+          id: cid,
+          name, doctor, governorate, phone,
+          whatsappPhone: phone,
+          email,
+          password: hashedPassword,
+          secretaryEmail,
+          secretaryPassword: hashedPassword,
+          status: 'trial',
+          createdAt: today,
+          expiryDate: addDays(today, 14)
+        };
+
+        const newData = createEmptyClinicData(doctor);
+
+        state.clinicDataMap = { [cid]: newData };
+        state.printQueueMap = {};
+        await syncClinicMeta(newMeta, true);
+        await syncClinicData(cid, true);
+
+        saveSession({ role: 'doctor', clinicId: cid });
+        attachClinicDataListener(cid);
+        attachPrintQueueListener(cid);
+        render();
+
+        openModal(`
+          <div class="p-6 space-y-4">
+            <div class="text-center">
+              <div class="w-14 h-14 rounded-2xl bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto text-2xl mb-2"><i class="fa-solid fa-circle-check"></i></div>
+              <h3 class="font-bold text-slate-900 text-lg">تم تفعيل عيادتك لمدة 14 يوماً مجاناً!</h3>
+              <p class="text-xs text-slate-500 mt-1">احتفظ ببيانات الدخول للطبيب والسكرتير:</p>
+            </div>
+            <div class="bg-slate-50 p-4 rounded-2xl space-y-2 text-xs">
+              <div class="font-bold text-teal-700">👨‍⚕️ حساب الطبيب:</div>
+              <div class="font-en" dir="ltr">${escapeHTML(email)} | ${escapeHTML(password)}</div>
+              <div class="border-t border-slate-200 my-2"></div>
+              <div class="font-bold text-slate-700">🎧 حساب السكرتير:</div>
+              <div class="font-en" dir="ltr">${escapeHTML(secretaryEmail)} | ${escapeHTML(password)}</div>
+            </div>
+            <button onclick="closeModal()" class="w-full py-3 bg-teal-600 text-white font-bold rounded-xl text-sm">ابدأ العمل الآن</button>
+          </div>
+        `);
+      } catch (err) {
+        console.error('handleClinicRegister error:', err);
+        showToast('تعذر إنشاء العيادة، يرجى المحاولة مرة أخرى', 'error');
+      } finally {
+        state.submittingAction = false;
       }
-
-      const today = todayISO();
-      const cid = 'clinic_' + Date.now();
-      const newMeta = {
-        id: cid,
-        name, doctor, governorate, phone,
-        whatsappPhone: phone,
-        email, password,
-        secretaryEmail,
-        secretaryPassword: password,
-        status: 'trial',
-        createdAt: today,
-        expiryDate: addDays(today, 14)
-      };
-
-      const newData = normalizeClinicData({
-        doctors: [{ id: 'doc-' + Date.now(), name: doctor, specialty: 'صاحب العيادة - طب الأسنان', percentage: 100 }],
-        patients: [],
-        appointments: [],
-        expenses: [],
-        labs: [],
-        inventory: [
-          { id: 'inv-1', name: 'إبر بنج موضعي', qty: 20, minQty: 10, unit: 'أمبولة' },
-          { id: 'inv-2', name: 'كفوف فحص طبية', qty: 5, minQty: 3, unit: 'علبة' }
-        ]
-      });
-
-      state.clinicDataMap[cid] = newData;
-      await syncClinicMeta(newMeta);
-      await syncClinicData(cid);
-
-      saveSession({ role: 'doctor', clinicId: cid });
-      attachClinicDataListener(cid);
-      attachPrintQueueListener(cid);
-      render();
-
-      openModal(`
-        <div class="p-6 space-y-4">
-          <div class="text-center">
-            <div class="w-14 h-14 rounded-2xl bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto text-2xl mb-2"><i class="fa-solid fa-circle-check"></i></div>
-            <h3 class="font-bold text-slate-900 text-lg">تم تفعيل عيادتك لمدة 14 يوماً مجاناً!</h3>
-            <p class="text-xs text-slate-500 mt-1">احتفظ ببيانات الدخول للطبيب والسكرتير:</p>
-          </div>
-          <div class="bg-slate-50 p-4 rounded-2xl space-y-2 text-xs">
-            <div class="font-bold text-teal-700">👨‍⚕️ حساب الطبيب:</div>
-            <div class="font-en" dir="ltr">${email} | ${password}</div>
-            <div class="border-t border-slate-200 my-2"></div>
-            <div class="font-bold text-slate-700">🎧 حساب السكرتير:</div>
-            <div class="font-en" dir="ltr">${secretaryEmail} | ${password}</div>
-          </div>
-          <button onclick="closeModal()" class="w-full py-3 bg-teal-600 text-white font-bold rounded-xl text-sm">ابدأ العمل الآن</button>
-        </div>
-      `);
     }
 
     function logout() {
-      if (state.activeListenerId && rtdb) {
-        rtdb.ref(`${DB_ROOT}/clinicData/${state.activeListenerId}`).off();
-        state.activeListenerId = null;
-      }
-      if (state.activePrintListenerId && rtdb) {
-        rtdb.ref(`${DB_ROOT}/printQueue/${state.activePrintListenerId}`).off();
-        state.activePrintListenerId = null;
-      }
+      detachClinicListeners();
+      state.clinicDataMap = {};
+      state.printQueueMap = {};
+      state.seenPrintJobIds = {};
+      state.printingJobIds.clear();
       state.activePrintModalJobId = null;
+      state.rxDraft = [];
+      state.selectedPatientId = null;
+      state.patientSearch = '';
+      state.doctorPatientFilter = '';
+      state.doctorFilterId = 'all';
+      state.lastWaitingCount = -1;
+      state.patientPageLimit = 40;
+      state.financialsPageLimit = 40;
+      state.expensesPageLimit = 40;
+      state.adminPageLimit = 40;
+      try { localStorage.removeItem(CACHE_KEY); } catch (_) {}
       closeModal();
       saveSession(null);
       render();
@@ -1507,82 +1884,116 @@
 
     async function handleSecretaryQuickBook(e) {
       e.preventDefault();
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      const name = document.getElementById('sec-name').value.trim();
-      const phone = sanitizePhone(document.getElementById('sec-phone').value);
-      const time = document.getElementById('sec-time').value.trim();
-      const doctorId = document.getElementById('sec-doctor').value;
-      const fee = sanitizeNumber(document.getElementById('sec-fee').value, 0);
-      const isPaid = document.getElementById('sec-paid').value === 'true';
-      const note = document.getElementById('sec-note').value.trim();
-      const alerts = MEDICAL_ALERTS_LIST.filter(a => document.getElementById('sec-alert-' + a.id)?.checked).map(a => a.id);
-      const today = todayISO();
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const name = (document.getElementById('sec-name')?.value || '').trim();
+        const phone = sanitizePhone(document.getElementById('sec-phone')?.value || '');
+        const time = (document.getElementById('sec-time')?.value || '').trim();
+        const doctorId = document.getElementById('sec-doctor')?.value || cData.doctors[0]?.id || '';
+        const fee = sanitizeNumber(document.getElementById('sec-fee')?.value, 0);
+        const isPaid = document.getElementById('sec-paid')?.value === 'true';
+        const note = (document.getElementById('sec-note')?.value || '').trim();
+        const alerts = MEDICAL_ALERTS_LIST.filter(a => document.getElementById('sec-alert-' + a.id)?.checked).map(a => a.id);
+        const today = todayISO();
 
-      let patient = cData.patients.find(p => p.phone === phone || p.name === name);
-      if (!patient) {
-        patient = {
-          id: 'pat-' + Date.now(),
-          name, phone, age: 30, alerts, notes: note,
-          totalCost: fee,
-          paid: isPaid ? fee : 0,
-          payments: isPaid && fee > 0 ? [{ id: 'pay-' + Date.now(), date: today, amount: fee, type: 'consultation', doctorId, note: 'كشفية' }] : [],
-          teeth: {},
-          gallery: []
-        };
-        cData.patients.unshift(patient);
-      } else {
-        patient.alerts = Array.from(new Set([...(patient.alerts || []), ...alerts]));
-        patient.totalCost = sanitizeNumber(patient.totalCost) + fee;
-        if (isPaid && fee > 0) {
-          patient.paid = sanitizeNumber(patient.paid) + fee;
-          patient.payments.push({ id: 'pay-' + Date.now(), date: today, amount: fee, type: 'consultation', doctorId, note: 'كشفية' });
+        if (!name || !phone) {
+          showToast('يرجى إدخال اسم المراجع ورقم الهاتف', 'warning');
+          return;
         }
+
+        const nowTs = Date.now();
+        const aptId = 'apt-' + nowTs;
+        let patient = cData.patients.find(p => (phone && p.phone === phone) || p.name === name);
+        if (!patient) {
+          patient = {
+            id: 'pat-' + nowTs,
+            name, phone, age: 30, alerts, notes: note,
+            totalCost: fee,
+            paid: isPaid ? fee : 0,
+            payments: isPaid && fee > 0 ? [{ id: 'pay-' + nowTs, aptId, date: today, amount: fee, type: 'consultation', doctorId, note: 'كشفية' }] : [],
+            teeth: {},
+            gallery: []
+          };
+          cData.patients.unshift(patient);
+        } else {
+          patient.alerts = Array.from(new Set([...(patient.alerts || []), ...alerts]));
+          patient.totalCost = sanitizeNumber(patient.totalCost) + fee;
+          if (isPaid && fee > 0) {
+            patient.paid = sanitizeNumber(patient.paid) + fee;
+            patient.payments.push({ id: 'pay-' + nowTs, aptId, date: today, amount: fee, type: 'consultation', doctorId, note: 'كشفية' });
+          }
+        }
+
+        cData.appointments.unshift({
+          id: aptId,
+          patientId: patient.id,
+          patientName: patient.name,
+          phone: patient.phone,
+          doctorId,
+          date: today,
+          time,
+          consultationFee: fee,
+          consultationPaid: isPaid,
+          treatmentCostToday: 0,
+          note,
+          status: 'waiting'
+        });
+
+        await syncClinicSubPath(clinic.id, ['patients', 'appointments']);
+        showToast(`تم حجز ${patient.name} وإرساله فوراً لشاشة الطبيب!`, 'success');
+        e.target.reset();
+        setSecPaidState(true);
+        render();
+      } catch (err) {
+        console.error('handleSecretaryQuickBook error:', err);
+        showToast('تعذر حفظ الحجز، يرجى المحاولة مرة أخرى', 'error');
+      } finally {
+        state.submittingAction = false;
       }
-
-      cData.appointments.unshift({
-        id: 'apt-' + Date.now(),
-        patientId: patient.id,
-        patientName: patient.name,
-        phone: patient.phone,
-        doctorId,
-        date: today,
-        time,
-        consultationFee: fee,
-        consultationPaid: isPaid,
-        treatmentCostToday: 0,
-        note,
-        status: 'waiting'
-      });
-
-      await syncClinicData(clinic.id);
-      showToast(`تم حجز ${patient.name} وإرساله فوراً لشاشة الطبيب!`, 'success');
-      e.target.reset();
-      setSecPaidState(true);
-      render();
     }
 
     async function toggleConsultationPaid(aptId) {
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      const apt = cData.appointments.find(a => a.id === aptId);
-      if (!apt) return;
-      const patient = cData.patients.find(p => p.id === apt.patientId);
-      const fee = sanitizeNumber(apt.consultationFee);
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const apt = cData.appointments.find(a => a.id === aptId);
+        if (!apt) return;
+        const patient = cData.patients.find(p => p.id === apt.patientId);
+        const fee = sanitizeNumber(apt.consultationFee);
 
-      if (!apt.consultationPaid) {
-        apt.consultationPaid = true;
-        if (patient && fee > 0) {
-          patient.paid = sanitizeNumber(patient.paid) + fee;
-          patient.payments.push({ id: 'pay-' + Date.now(), date: todayISO(), amount: fee, type: 'consultation', doctorId: apt.doctorId, note: 'تسديد كشفية' });
+        if (!apt.consultationPaid) {
+          apt.consultationPaid = true;
+          if (patient && fee > 0) {
+            patient.paid = sanitizeNumber(patient.paid) + fee;
+            patient.payments.push({ id: 'pay-' + Date.now(), aptId: apt.id, date: apt.date || todayISO(), amount: fee, type: 'consultation', doctorId: apt.doctorId, note: 'تسديد كشفية' });
+          }
+          showToast('تم تعديل الكشفية إلى مدفوعة كاش ✅', 'success');
+        } else {
+          apt.consultationPaid = false;
+          if (patient && fee > 0) {
+            // Reverse the matching consultation payment so re-toggling never double-charges
+            let idx = patient.payments.findIndex(pay => pay.aptId === apt.id && pay.type === 'consultation');
+            if (idx === -1) {
+              idx = patient.payments.findIndex(pay => pay.type === 'consultation' && pay.date === apt.date && sanitizeNumber(pay.amount) === fee);
+            }
+            if (idx !== -1) {
+              patient.payments.splice(idx, 1);
+            }
+            patient.paid = Math.max(0, sanitizeNumber(patient.paid) - fee);
+          }
+          showToast('تم تعديل الكشفية إلى آجل ⏳', 'warning');
         }
-        showToast('تم تعديل الكشفية إلى مدفوعة كاش ✅', 'success');
-      } else {
-        apt.consultationPaid = false;
-        showToast('تم تعديل الكشفية إلى آجل ⏳', 'warning');
+        await syncClinicSubPath(clinic.id, ['patients', 'appointments']);
+        render();
+      } catch (err) {
+        console.error('toggleConsultationPaid error:', err);
+        showToast('تعذر تحديث حالة الكشفية', 'error');
       }
-      await syncClinicData(clinic.id);
-      render();
     }
 
     function reopenPendingPrintJob(jobId) {
@@ -1636,7 +2047,7 @@
                 <div class="flex items-center gap-1.5 font-semibold truncate ${state.cloudOnline ? 'text-emerald-300' : 'text-amber-300'}">
                   <span>${state.cloudOnline ? 'متصل بالسحابة لحظياً 🟢' : 'جاري المزامنة السحابية 🟡'}</span>
                 </div>
-                <button onclick="switchRole('doctor', '${clinic.id}')" class="shrink-0 px-2.5 py-1 bg-teal-600/30 hover:bg-teal-600/50 text-teal-200 border border-teal-500/30 rounded-lg font-bold transition flex items-center gap-1">
+                <button onclick="promptSwitchToDoctorModal('${escapeAttr(clinic.id)}')" class="shrink-0 px-2.5 py-1 bg-teal-600/30 hover:bg-teal-600/50 text-teal-200 border border-teal-500/30 rounded-lg font-bold transition flex items-center gap-1">
                   <i class="fa-solid fa-user-doctor"></i>
                   <span>التبديل لشاشة الطبيب</span>
                 </button>
@@ -1668,7 +2079,7 @@
                     <div class="text-[11px] text-amber-800">${escapeHTML(pendingPrintJobs[0].typeLabel)} — ${escapeHTML(pendingPrintJobs[0].patientName)}</div>
                   </div>
                 </div>
-                <button onclick="reopenPendingPrintJob('${pendingPrintJobs[0].id}')" class="shrink-0 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl shadow-sm transition flex items-center justify-center gap-1.5">
+                <button onclick="reopenPendingPrintJob('${escapeAttr(pendingPrintJobs[0].id)}')" class="shrink-0 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl shadow-sm transition flex items-center justify-center gap-1.5">
                   <i class="fa-solid fa-print"></i>
                   <span>فتح للطباعة الآن</span>
                 </button>
@@ -1795,10 +2206,12 @@
                   </div>
                   <span class="text-xs font-bold bg-teal-50 text-teal-700 px-3 py-1 rounded-full">مباشر</span>
                 </div>
-                ${todayQueue.length === 0 ? `<div class="p-10 text-center text-slate-400 text-sm">لا توجد حجوزات لليوم بعد.</div>` : `
+                ${todayQueue.length === 0 ? `<div class="p-10 text-center text-slate-400 text-sm">لا توجد حجوزات لليوم بعد.</div>` : (() => {
+                  const secDocById = new Map(cData.doctors.map(d => [d.id, d]));
+                  return `
                   <div class="divide-y divide-slate-100">
                     ${todayQueue.map(a => {
-                      const docObj = cData.doctors.find(d => d.id === a.doctorId);
+                      const docObj = secDocById.get(a.doctorId);
                       const st = QUEUE_STATUSES[a.status] || QUEUE_STATUSES.waiting;
                       return `
                         <div class="p-4 space-y-3">
@@ -1813,18 +2226,18 @@
                           </div>
                           <div class="flex items-center justify-between bg-slate-50 px-3 py-2 rounded-xl text-xs">
                             <span class="text-slate-600">الكشفية: <strong class="text-slate-900">${formatIQD(a.consultationFee)}</strong></span>
-                            <button onclick="toggleConsultationPaid('${a.id}')" class="px-2.5 py-1 rounded-lg font-bold ${a.consultationPaid ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}">
+                            <button onclick="toggleConsultationPaid('${escapeAttr(a.id)}')" class="px-2.5 py-1 rounded-lg font-bold ${a.consultationPaid ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}">
                               ${a.consultationPaid ? '✓ مدفوعة كاش' : '⏳ آجل (اضغط للتسديد)'}
                             </button>
                           </div>
                           <div class="grid grid-cols-3 gap-2">
-                            <button onclick="sendWhatsAppReminder('${escapeHTML(a.phone)}','${escapeHTML(a.patientName)}','${a.date}','${escapeHTML(a.time)}','${escapeHTML(clinic.name)}')" class="py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold rounded-xl flex items-center justify-center gap-1">
+                            <button onclick="sendWhatsAppReminderByApt('${escapeAttr(a.id)}')" class="py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold rounded-xl flex items-center justify-center gap-1">
                               <i class="fa-brands fa-whatsapp"></i> تذكير
                             </button>
-                            <button onclick="openAddPaymentModal('${a.patientId}')" class="py-2 bg-teal-50 hover:bg-teal-100 text-teal-700 text-xs font-bold rounded-xl flex items-center justify-center gap-1">
+                            <button onclick="openAddPaymentModal('${escapeAttr(a.patientId)}')" class="py-2 bg-teal-50 hover:bg-teal-100 text-teal-700 text-xs font-bold rounded-xl flex items-center justify-center gap-1">
                               <i class="fa-solid fa-money-bill-wave"></i> دفعة
                             </button>
-                            <button onclick="printThermalPatientReceipt('${a.patientId}')" class="py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1">
+                            <button onclick="printThermalPatientReceipt('${escapeAttr(a.patientId)}')" class="py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1">
                               <i class="fa-solid fa-print"></i> وصل
                             </button>
                           </div>
@@ -1832,7 +2245,8 @@
                       `;
                     }).join('')}
                   </div>
-                `}
+                `;
+                })()}
               </div>
             ` : state.secretaryTab === 'patients' ? renderReceptionPatientsView(cData) : renderDailyCashboxTab(clinic, cData, stats)}
           </main>
@@ -1842,12 +2256,20 @@
 
     function renderReceptionPatientsView(cData) {
       const q = state.patientSearch.trim().toLowerCase();
-      const list = cData.patients.filter(p => p.name.toLowerCase().includes(q) || (p.phone || '').includes(q));
+      const list = q
+        ? cData.patients.filter(p => (p.name || '').toLowerCase().includes(q) || (p.phone || '').includes(q))
+        : cData.patients;
+      const visible = list.slice(0, state.patientPageLimit);
+      const remaining = Math.max(0, list.length - visible.length);
+
       return `
         <div class="space-y-4">
-          <input type="text" value="${escapeHTML(state.patientSearch)}" oninput="state.patientSearch=this.value; render();" placeholder="🔍 ابحث باسم المريض أو الهاتف..." class="w-full sm:max-w-sm px-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-teal-500" />
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <input id="sec-patient-search" type="text" value="${escapeHTML(state.patientSearch)}" oninput="handleSearchInput('patientSearch', this.value, 'sec-patient-search')" placeholder="🔍 ابحث باسم المريض أو الهاتف..." class="w-full sm:max-w-sm px-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-teal-500" />
+            <span class="text-xs font-bold text-slate-500">إجمالي السجلات: <strong class="font-num text-slate-800">${list.length}</strong></span>
+          </div>
           <div class="grid gap-3">
-            ${list.map(p => {
+            ${visible.length === 0 ? `<div class="bg-white p-8 rounded-2xl border border-slate-200 text-center text-slate-400 text-sm">${q ? 'لا توجد نتائج مطابقة للبحث.' : 'لا يوجد مرضى مسجلون بعد.'}</div>` : visible.map(p => {
               const rem = Math.max(0, sanitizeNumber(p.totalCost) - sanitizeNumber(p.paid));
               return `
                 <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1856,13 +2278,18 @@
                     <div class="text-xs text-slate-500">📞 ${escapeHTML(p.phone)} • المتبقي: <strong class="${rem > 0 ? 'text-rose-600' : 'text-emerald-600'}">${formatIQD(rem)}</strong></div>
                   </div>
                   <div class="flex gap-2">
-                    <button onclick="openAddPaymentModal('${p.id}')" class="px-3 py-1.5 bg-teal-600 text-white text-xs font-bold rounded-xl">💵 استلام دفعة</button>
-                    <button onclick="printThermalPatientReceipt('${p.id}')" class="px-3 py-1.5 bg-slate-900 text-white text-xs font-bold rounded-xl">🖨️ وصل</button>
+                    <button onclick="openAddPaymentModal('${escapeAttr(p.id)}')" class="px-3 py-1.5 bg-teal-600 text-white text-xs font-bold rounded-xl">💵 استلام دفعة</button>
+                    <button onclick="printThermalPatientReceipt('${escapeAttr(p.id)}')" class="px-3 py-1.5 bg-slate-900 text-white text-xs font-bold rounded-xl">🖨️ وصل</button>
                   </div>
                 </div>
               `;
             }).join('')}
           </div>
+          ${remaining > 0 ? `
+            <button onclick="state.patientPageLimit += 40; render();" class="w-full py-2.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-bold text-xs rounded-xl transition">
+              عرض المزيد (متبقي ${remaining} سجل)
+            </button>
+          ` : ''}
         </div>
       `;
     }
@@ -1926,7 +2353,7 @@
             </nav>
 
             <div class="p-3.5 border-t border-slate-800 space-y-2">
-              <button onclick="switchRole('secretary', '${clinic.id}')" class="w-full py-2 bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+              <button onclick="switchRole('secretary', '${escapeAttr(clinic.id)}')" class="w-full py-2 bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
                 <i class="fa-solid fa-headset"></i> التبديل لواجهة السكرتير
               </button>
               <button onclick="triggerPWAInstall()" class="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl transition">📲 تثبيت التطبيق</button>
@@ -1941,17 +2368,17 @@
                 <span>•</span>
                 <span>${isTrial ? `تجربة مجانية: متبقي <strong>${daysLeft} يوم</strong>` : `اشتراك نشط: متبقي <strong>${daysLeft} يوم</strong>`}</span>
               </div>
-              <a href="https://wa.me/${SUPPORT_PHONE}?text=${encodeURIComponent('مرحباً، أرغب بتجديد اشتراك عيادة: ' + clinic.name)}" target="_blank" class="px-2.5 py-0.5 rounded-lg font-bold bg-teal-600 text-white">تجديد عبر واتساب</a>
+              <a href="https://wa.me/${SUPPORT_PHONE}?text=${encodeURIComponent('مرحباً، أرغب بتجديد اشتراك عيادة: ' + clinic.name)}" target="_blank" rel="noopener noreferrer" class="px-2.5 py-0.5 rounded-lg font-bold bg-teal-600 text-white">تجديد عبر واتساب</a>
             </div>
 
             <header class="bg-white border-b border-slate-200/80 px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3 sticky top-0 z-20">
               <div class="flex items-center gap-2.5 min-w-0">
                 <button onclick="state.mobileMenuOpen=true; render();" class="lg:hidden p-2 rounded-xl bg-slate-100 text-slate-700"><i class="fa-solid fa-bars"></i></button>
-                <h2 class="text-sm sm:text-lg font-bold text-slate-900 truncate">${navItems.find(n => n.id === state.doctorTab)?.label}</h2>
+                <h2 class="text-sm sm:text-lg font-bold text-slate-900 truncate">${navItems.find(n => n.id === state.doctorTab)?.label || ''}</h2>
               </div>
               <select onchange="state.doctorFilterId=this.value; render();" class="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-700 outline-none max-w-[160px] sm:max-w-xs truncate">
                 <option value="all" ${state.doctorFilterId === 'all' ? 'selected' : ''}>جميع الأطباء</option>
-                ${cData.doctors.map(d => `<option value="${d.id}" ${state.doctorFilterId === d.id ? 'selected' : ''}>${escapeHTML(d.name)}</option>`).join('')}
+                ${cData.doctors.map(d => `<option value="${escapeAttr(d.id)}" ${state.doctorFilterId === d.id ? 'selected' : ''}>${escapeHTML(d.name)}</option>`).join('')}
               </select>
             </header>
 
@@ -1998,8 +2425,6 @@
               <div class="divide-y divide-slate-100">
                 ${stats.rows.map(r => {
                   const st = QUEUE_STATUSES[r.status] || QUEUE_STATUSES.waiting;
-                  const pat = cData.patients.find(p => p.id === r.apt.patientId);
-                  const hasAlerts = (pat?.alerts || []).length > 0;
                   return `
                     <div class="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-slate-50/70">
                       <div class="flex items-start gap-3">
@@ -2008,17 +2433,17 @@
                           <div class="flex items-center gap-2 flex-wrap">
                             <span class="font-bold text-slate-900 text-sm">${escapeHTML(r.patientName)}</span>
                             <span class="px-2 py-0.5 rounded-md text-[11px] font-bold border ${st.cls}">${st.label}</span>
-                            ${hasAlerts ? `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-100 text-rose-700"><i class="fa-solid fa-triangle-exclamation ml-1"></i>تنبيه طبي</span>` : ''}
+                            ${r.hasAlerts ? `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-100 text-rose-700"><i class="fa-solid fa-triangle-exclamation ml-1"></i>تنبيه طبي</span>` : ''}
                           </div>
                           <div class="text-xs text-slate-500 mt-1">👨‍⚕️ ${escapeHTML(r.doctorName)} • الكشفية: ${formatIQD(r.consultFee)} ${r.apt.note ? `• 📝 ${escapeHTML(r.apt.note)}` : ''}</div>
                         </div>
                       </div>
                       <div class="flex flex-wrap gap-2">
-                        <button onclick="enterChairAndChart('${r.apt.id}', '${r.apt.patientId}')" class="px-3.5 py-2 bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold rounded-xl">
+                        <button onclick="enterChairAndChart('${escapeAttr(r.apt.id)}', '${escapeAttr(r.apt.patientId)}')" class="px-3.5 py-2 bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold rounded-xl">
                           <i class="fa-solid fa-tooth ml-1"></i> إدخال للكرسي / بدء العلاج
                         </button>
                         ${r.status !== 'completed' ? `
-                          <button onclick="markVisitCompleted('${r.apt.id}')" class="px-3 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold rounded-xl">
+                          <button onclick="markVisitCompleted('${escapeAttr(r.apt.id)}')" class="px-3 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold rounded-xl">
                             <i class="fa-solid fa-check ml-1"></i> إكمال
                           </button>
                         ` : ''}
@@ -2034,24 +2459,36 @@
     }
 
     async function enterChairAndChart(aptId, patientId) {
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      const apt = cData.appointments.find(a => a.id === aptId);
-      if (apt) apt.status = 'with_doctor';
-      state.selectedPatientId = patientId;
-      state.doctorTab = 'patients';
-      await syncClinicData(clinic.id);
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const apt = cData.appointments.find(a => a.id === aptId);
+        if (apt) apt.status = 'with_doctor';
+        state.selectedPatientId = patientId;
+        state.doctorTab = 'patients';
+        await syncClinicSubPath(clinic.id, ['appointments']);
+        render();
+      } catch (err) {
+        console.error('enterChairAndChart error:', err);
+        showToast('تعذر تحديث حالة المراجع', 'error');
+      }
     }
 
     async function markVisitCompleted(aptId) {
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      const apt = cData.appointments.find(a => a.id === aptId);
-      if (apt) apt.status = 'completed';
-      await syncClinicData(clinic.id);
-      showToast('تم إكمال المراجعة بنجاح', 'success');
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const apt = cData.appointments.find(a => a.id === aptId);
+        if (apt) apt.status = 'completed';
+        await syncClinicSubPath(clinic.id, ['appointments']);
+        showToast('تم إكمال المراجعة بنجاح', 'success');
+        render();
+      } catch (err) {
+        console.error('markVisitCompleted error:', err);
+        showToast('تعذر تحديث حالة المراجعة', 'error');
+      }
     }
 
     function renderDoctorPatientsAndChart(clinic, cData) {
@@ -2063,6 +2500,13 @@
         state.selectedPatientId = patients[0].id;
       }
       const p = patients.find(x => x.id === state.selectedPatientId);
+      const qDoc = state.doctorPatientFilter.trim().toLowerCase();
+      let selectorPatients = qDoc
+        ? patients.filter(x => (x.name || '').toLowerCase().includes(qDoc) || (x.phone || '').includes(qDoc))
+        : patients;
+      if (p && !selectorPatients.some(x => x.id === p.id)) {
+        selectorPatients = [p, ...selectorPatients];
+      }
       const rem = Math.max(0, sanitizeNumber(p.totalCost) - sanitizeNumber(p.paid));
       const alerts = p.alerts || [];
 
@@ -2071,9 +2515,9 @@
 
       function toothSVG(num, isUpper) {
         const rec = p.teeth?.[num];
-        const st = TOOTH_STATUSES[rec?.status || 'healthy'];
+        const st = TOOTH_STATUSES[rec?.status] || TOOTH_STATUSES.healthy;
         return `
-          <button onclick="openToothModal('${p.id}', '${num}')" class="tooth-btn flex flex-col items-center gap-1 p-1 rounded-xl hover:bg-teal-50/70">
+          <button onclick="openToothModal('${escapeAttr(p.id)}', '${num}')" class="tooth-btn flex flex-col items-center gap-1 p-1 rounded-xl hover:bg-teal-50/70">
             ${isUpper ? `<span class="text-[10px] font-bold font-num text-slate-500">${num}</span>` : ''}
             <svg class="w-8 h-10 sm:w-9 sm:h-12 ${isUpper ? '' : 'rotate-180'}" viewBox="0 0 40 50">
               <path d="M8 14 C8 5, 16 4, 20 7 C24 4, 32 5, 32 14 C32 23, 28 30, 26 42 C25 46, 22 46, 21 38 L20 32 L19 38 C18 46, 15 46, 14 42 C12 30, 8 23, 8 14 Z" fill="${st.color}" stroke="${st.stroke}" stroke-width="2.2" />
@@ -2085,13 +2529,16 @@
       return `
         <div class="space-y-4">
           <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <select onchange="state.selectedPatientId=this.value; state.rxDraft=[]; render();" class="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 font-bold text-sm outline-none focus:border-teal-500">
-              ${patients.map(x => `<option value="${x.id}" ${x.id === p.id ? 'selected' : ''}>${escapeHTML(x.name)} — ${escapeHTML(x.phone)}</option>`).join('')}
-            </select>
+            <div class="flex flex-wrap items-center gap-2 flex-1">
+              ${patients.length > 20 ? `<input id="doc-patient-filter" type="text" value="${escapeHTML(state.doctorPatientFilter)}" oninput="handleSearchInput('doctorPatientFilter', this.value, 'doc-patient-filter')" placeholder="🔍 تصفية سريعة..." class="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-teal-500 w-36 sm:w-44" />` : ''}
+              <select onchange="state.selectedPatientId=this.value; state.rxDraft=[]; render();" class="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 font-bold text-sm outline-none focus:border-teal-500 max-w-full">
+                ${selectorPatients.slice(0, 150).map(x => `<option value="${escapeAttr(x.id)}" ${x.id === p.id ? 'selected' : ''}>${escapeHTML(x.name)} — ${escapeHTML(x.phone)}</option>`).join('')}
+              </select>
+            </div>
             <div class="flex flex-wrap gap-2">
-              <button onclick="openEditAlertsModal('${p.id}')" class="px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-xl">⚠️ التنبيهات الطبية</button>
+              <button onclick="openEditAlertsModal('${escapeAttr(p.id)}')" class="px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-xl">⚠️ التنبيهات الطبية</button>
               <button onclick="state.doctorTab='rx'; render();" class="px-3 py-2 bg-teal-50 hover:bg-teal-100 text-teal-800 text-xs font-bold rounded-xl">💊 كتابة وصفة (Rx)</button>
-              <button onclick="openAddPaymentModal('${p.id}')" class="px-3 py-2 bg-teal-600 text-white text-xs font-bold rounded-xl">💵 دفعة</button>
+              <button onclick="openAddPaymentModal('${escapeAttr(p.id)}')" class="px-3 py-2 bg-teal-600 text-white text-xs font-bold rounded-xl">💵 دفعة</button>
             </div>
           </div>
 
@@ -2101,10 +2548,10 @@
                 <i class="fa-solid fa-triangle-exclamation text-amber-300 text-lg animate-pulse"></i>
                 <span>تنبيه طبي حرج:</span>
                 <div class="flex flex-wrap gap-1.5">
-                  ${alerts.map(id => `<span class="bg-white/20 px-2.5 py-0.5 rounded-lg text-xs">${MEDICAL_ALERTS_LIST.find(a => a.id === id)?.label || id}</span>`).join('')}
+                  ${alerts.map(id => `<span class="bg-white/20 px-2.5 py-0.5 rounded-lg text-xs">${escapeHTML(MEDICAL_ALERTS_LIST.find(a => a.id === id)?.label || id)}</span>`).join('')}
                 </div>
               </div>
-              <button onclick="openEditAlertsModal('${p.id}')" class="text-xs underline text-rose-100">تعديل</button>
+              <button onclick="openEditAlertsModal('${escapeAttr(p.id)}')" class="text-xs underline text-rose-100">تعديل</button>
             </div>
           ` : ''}
 
@@ -2146,19 +2593,19 @@
               </div>
               <label class="px-3.5 py-2 bg-slate-900 text-white text-xs font-bold rounded-xl cursor-pointer hover:bg-slate-800">
                 <i class="fa-solid fa-upload ml-1"></i> رفع صورة (${state.galleryFilter === 'xray' ? 'أشعة' : 'قبل/بعد'})
-                <input type="file" accept="image/*" class="hidden" onchange="handleGalleryUpload(this, '${p.id}')" />
+                <input type="file" accept="image/*" class="hidden" onchange="handleGalleryUpload(this, '${escapeAttr(p.id)}')" />
               </label>
             </div>
-            ${(p.gallery || []).filter(g => g.type === state.galleryFilter).length === 0 ? `
+            ${(p.gallery || []).filter(g => g.type === state.galleryFilter && isSafeImageDataURL(g.data)).length === 0 ? `
               <div class="py-8 text-center text-slate-400 text-xs">لا توجد صور مرفوعة في هذا القسم بعد.</div>
             ` : `
               <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                ${(p.gallery || []).filter(g => g.type === state.galleryFilter).map(g => `
+                ${(p.gallery || []).filter(g => g.type === state.galleryFilter && isSafeImageDataURL(g.data)).map(g => `
                   <div class="border border-slate-200 rounded-2xl overflow-hidden bg-slate-50">
-                    <img src="${g.data}" class="w-full h-48 object-cover bg-slate-900" alt="Dental" />
+                    <img src="${g.data}" class="w-full h-48 object-cover bg-slate-900" alt="Dental" loading="lazy" />
                     <div class="p-3 flex items-center justify-between text-xs">
-                      <span class="font-bold text-slate-700">${escapeHTML(g.label)} (${g.date})</span>
-                      <button onclick="deleteGalleryItem('${p.id}', '${g.id}')" class="text-rose-600 font-bold">حذف</button>
+                      <span class="font-bold text-slate-700">${escapeHTML(g.label)} (${escapeHTML(g.date)})</span>
+                      <button onclick="deleteGalleryItem('${escapeAttr(p.id)}', '${escapeAttr(g.id)}')" class="text-rose-600 font-bold">حذف</button>
                     </div>
                   </div>
                 `).join('')}
@@ -2297,6 +2744,10 @@
       const totalRevenue = cData.patients.reduce((s, p) => s + sanitizeNumber(p.paid), 0);
       const totalExpenses = cData.expenses.reduce((s, e) => s + sanitizeNumber(e.amount), 0);
       const netProfit = totalRevenue - totalExpenses;
+      const visiblePatients = cData.patients.slice(0, state.financialsPageLimit);
+      const remainingPatients = Math.max(0, cData.patients.length - visiblePatients.length);
+      const visibleExpenses = cData.expenses.slice(0, state.expensesPageLimit);
+      const remainingExpenses = Math.max(0, cData.expenses.length - visibleExpenses.length);
 
       return `
         <div class="space-y-6">
@@ -2308,9 +2759,12 @@
 
           <div class="grid lg:grid-cols-2 gap-6">
             <div class="bg-white p-5 rounded-2xl border border-slate-200 space-y-4">
-              <h3 class="font-bold text-slate-900">سجل أقساط وديون المرضى</h3>
+              <div class="flex items-center justify-between">
+                <h3 class="font-bold text-slate-900">سجل أقساط وديون المرضى</h3>
+                <span class="text-xs font-num text-slate-400">${cData.patients.length} مريض</span>
+              </div>
               <div class="divide-y divide-slate-100">
-                ${cData.patients.map(p => {
+                ${visiblePatients.length === 0 ? `<div class="py-8 text-center text-slate-400 text-xs">لا يوجد مرضى أو حسابات مسجلة بعد.</div>` : visiblePatients.map(p => {
                   const rem = Math.max(0, sanitizeNumber(p.totalCost) - sanitizeNumber(p.paid));
                   return `
                     <div class="py-3 flex items-center justify-between gap-2 text-xs sm:text-sm">
@@ -2319,13 +2773,16 @@
                         <div class="text-xs text-slate-500">الواصل: ${formatIQD(p.paid)} • المتبقي: <strong class="${rem > 0 ? 'text-rose-600' : 'text-emerald-600'}">${formatIQD(rem)}</strong></div>
                       </div>
                       <div class="flex gap-1.5">
-                        <button onclick="openAddPaymentModal('${p.id}')" class="px-2.5 py-1.5 bg-teal-600 text-white text-xs font-bold rounded-xl">💵 دفعة</button>
-                        <button onclick="shareReceiptWhatsApp('${p.id}')" class="px-2.5 py-1.5 bg-emerald-50 text-emerald-700 text-xs font-bold rounded-xl"><i class="fa-brands fa-whatsapp"></i></button>
+                        <button onclick="openAddPaymentModal('${escapeAttr(p.id)}')" class="px-2.5 py-1.5 bg-teal-600 text-white text-xs font-bold rounded-xl">💵 دفعة</button>
+                        <button onclick="shareReceiptWhatsApp('${escapeAttr(p.id)}')" class="px-2.5 py-1.5 bg-emerald-50 text-emerald-700 text-xs font-bold rounded-xl"><i class="fa-brands fa-whatsapp"></i></button>
                       </div>
                     </div>
                   `;
                 }).join('')}
               </div>
+              ${remainingPatients > 0 ? `
+                <button onclick="state.financialsPageLimit += 40; render();" class="w-full py-2 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold rounded-xl">عرض المزيد (+${Math.min(40, remainingPatients)})</button>
+              ` : ''}
             </div>
 
             <div class="bg-white p-5 rounded-2xl border border-slate-200 space-y-4">
@@ -2334,20 +2791,23 @@
                 <button onclick="openAddExpenseModal()" class="px-3.5 py-1.5 bg-teal-600 text-white text-xs font-bold rounded-xl">+ تسجيل مصروف</button>
               </div>
               <div class="divide-y divide-slate-100">
-                ${cData.expenses.length === 0 ? `<div class="py-8 text-center text-slate-400 text-xs">لا توجد مصاريف مسجلة.</div>` : cData.expenses.map(ex => `
+                ${visibleExpenses.length === 0 ? `<div class="py-8 text-center text-slate-400 text-xs">لا توجد مصاريف مسجلة.</div>` : visibleExpenses.map(ex => `
                   <div class="py-3 flex items-center justify-between text-xs sm:text-sm">
                     <div>
                       <span class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-bold text-[11px] ml-2">${escapeHTML(ex.category)}</span>
                       <span class="font-semibold text-slate-800">${escapeHTML(ex.note || '')}</span>
-                      <div class="text-[11px] text-slate-400 font-num mt-0.5">${ex.date}</div>
+                      <div class="text-[11px] text-slate-400 font-num mt-0.5">${escapeHTML(ex.date)}</div>
                     </div>
                     <div class="flex items-center gap-3">
                       <strong class="text-rose-600">- ${formatIQD(ex.amount)}</strong>
-                      <button onclick="deleteExpense('${ex.id}')" class="text-slate-400 hover:text-rose-600">✕</button>
+                      <button onclick="deleteExpense('${escapeAttr(ex.id)}')" class="text-slate-400 hover:text-rose-600">✕</button>
                     </div>
                   </div>
                 `).join('')}
               </div>
+              ${remainingExpenses > 0 ? `
+                <button onclick="state.expensesPageLimit += 40; render();" class="w-full py-2 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold rounded-xl">عرض المزيد (+${Math.min(40, remainingExpenses)})</button>
+              ` : ''}
             </div>
           </div>
         </div>
@@ -2355,6 +2815,15 @@
     }
 
     function renderDoctorOpsTab(clinic, cData) {
+      // Single-pass O(P * Pay) aggregation instead of nested O(D * P * Pay)
+      const revenueByDoctor = new Map();
+      cData.patients.forEach(p => {
+        (p.payments || []).forEach(pay => {
+          if (!pay || !pay.doctorId) return;
+          revenueByDoctor.set(pay.doctorId, (revenueByDoctor.get(pay.doctorId) || 0) + sanitizeNumber(pay.amount));
+        });
+      });
+
       return `
         <div class="space-y-6">
           <div class="bg-white p-5 rounded-2xl border border-slate-200 space-y-4">
@@ -2364,14 +2833,14 @@
             </div>
             <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
               ${cData.doctors.map(d => {
-                const revenue = cData.patients.reduce((sum, p) => sum + p.payments.filter(pay => pay.doctorId === d.id).reduce((s, x) => s + sanitizeNumber(x.amount), 0), 0);
+                const revenue = revenueByDoctor.get(d.id) || 0;
                 const share = Math.round((revenue * sanitizeNumber(d.percentage)) / 100);
                 const clinicShare = Math.max(0, revenue - share);
                 return `
                   <div class="p-4 rounded-2xl border border-slate-200 bg-slate-50/50 space-y-2">
                     <div class="flex justify-between items-start">
                       <div><div class="font-bold text-sm text-slate-900">${escapeHTML(d.name)}</div><div class="text-[11px] text-slate-500">${escapeHTML(d.specialty)}</div></div>
-                      <span class="px-2 py-0.5 rounded-lg bg-teal-100 text-teal-800 font-bold text-xs font-num">${d.percentage}%</span>
+                      <span class="px-2 py-0.5 rounded-lg bg-teal-100 text-teal-800 font-bold text-xs font-num">${sanitizeNumber(d.percentage)}%</span>
                     </div>
                     <div class="text-xs space-y-1 pt-2 border-t border-slate-200/70">
                       <div class="flex justify-between"><span>الإيراد:</span><strong>${formatIQD(revenue)}</strong></div>
@@ -2391,11 +2860,11 @@
                 <button onclick="openAddLabModal()" class="px-3.5 py-1.5 bg-teal-600 text-white text-xs font-bold rounded-xl">+ طلب مختبر</button>
               </div>
               <div class="space-y-3">
-                ${cData.labs.map(l => `
+                ${cData.labs.length === 0 ? `<div class="py-8 text-center text-slate-400 text-xs">لا توجد طلبات مختبر مسجلة بعد.</div>` : cData.labs.map(l => `
                   <div class="p-3.5 rounded-xl border border-slate-200 space-y-2">
                     <div class="flex justify-between text-xs sm:text-sm"><strong class="text-slate-900">${escapeHTML(l.caseType)}</strong><span class="font-bold text-teal-700">${formatIQD(l.cost)}</span></div>
-                    <div class="text-xs text-slate-500">المريض: ${escapeHTML(l.patientName)} • المختبر: ${escapeHTML(l.labName)} • الاستلام: ${l.dueDate}</div>
-                    <select onchange="updateLabStatus('${l.id}', this.value)" class="w-full text-xs font-bold px-3 py-1.5 rounded-lg border bg-slate-50">
+                    <div class="text-xs text-slate-500">المريض: ${escapeHTML(l.patientName)} • المختبر: ${escapeHTML(l.labName)} • الاستلام: ${escapeHTML(l.dueDate)}</div>
+                    <select onchange="updateLabStatus('${escapeAttr(l.id)}', this.value)" class="w-full text-xs font-bold px-3 py-1.5 rounded-lg border bg-slate-50">
                       <option value="in_progress" ${l.status === 'in_progress' ? 'selected' : ''}>⏳ قيد العمل</option>
                       <option value="ready" ${l.status === 'ready' ? 'selected' : ''}>📦 جاهز</option>
                       <option value="delivered" ${l.status === 'delivered' ? 'selected' : ''}>✅ تم التسليم</option>
@@ -2411,17 +2880,17 @@
                 <button onclick="openAddInventoryModal()" class="px-3.5 py-1.5 bg-teal-600 text-white text-xs font-bold rounded-xl">+ إضافة مادة</button>
               </div>
               <div class="space-y-2.5">
-                ${cData.inventory.map(item => {
+                ${cData.inventory.length === 0 ? `<div class="py-8 text-center text-slate-400 text-xs">لا توجد مواد مسجلة في المخزن بعد.</div>` : cData.inventory.map(item => {
                   const isLow = sanitizeNumber(item.qty) <= sanitizeNumber(item.minQty);
                   return `
                     <div class="p-3 rounded-xl border ${isLow ? 'border-rose-300 bg-rose-50/40' : 'border-slate-200'} flex items-center justify-between gap-2">
                       <div>
                         <div class="font-bold text-xs sm:text-sm text-slate-900">${escapeHTML(item.name)} ${isLow ? `<span class="px-2 py-0.5 bg-rose-100 text-rose-700 text-[10px] rounded-md mr-1">قارب على النفاد</span>` : ''}</div>
-                        <div class="text-xs text-slate-500">المتوفر: <strong class="font-num ${isLow ? 'text-rose-600' : 'text-slate-900'}">${item.qty}</strong> ${escapeHTML(item.unit)}</div>
+                        <div class="text-xs text-slate-500">المتوفر: <strong class="font-num ${isLow ? 'text-rose-600' : 'text-slate-900'}">${sanitizeNumber(item.qty)}</strong> ${escapeHTML(item.unit)}</div>
                       </div>
                       <div class="flex items-center gap-1.5">
-                        <button onclick="adjustInventory('${item.id}', -1)" class="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 font-bold">-</button>
-                        <button onclick="adjustInventory('${item.id}', 1)" class="w-7 h-7 rounded-lg bg-teal-600 text-white font-bold">+</button>
+                        <button onclick="adjustInventory('${escapeAttr(item.id)}', -1)" class="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 font-bold">-</button>
+                        <button onclick="adjustInventory('${escapeAttr(item.id)}', 1)" class="w-7 h-7 rounded-lg bg-teal-600 text-white font-bold">+</button>
                       </div>
                     </div>
                   `;
@@ -2434,6 +2903,7 @@
     }
 
     function renderClinicSettingsTab(clinic) {
+      const displayWa = getClinicWhatsAppPhone(clinic);
       return `
         <div class="grid lg:grid-cols-2 gap-6">
           <div class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
@@ -2445,16 +2915,16 @@
               </div>
               <div>
                 <label class="block text-xs font-bold text-slate-700 mb-1">رقم واتساب العيادة / السكرتارية</label>
-                <input id="set-whatsapp-phone" dir="ltr" placeholder="077xxxxxxxx" value="${escapeHTML(clinic.whatsappPhone || clinic.phone || '')}" class="w-full px-3.5 py-2.5 rounded-xl border text-sm font-en text-right" />
-                <p class="text-[11px] text-slate-500 mt-1">يُعتمد تلقائياً في ترويسة الوصولات والوصفات الطبية وتوقيع رسائل الواتساب للمرضى.</p>
+                <input id="set-whatsapp-phone" dir="ltr" placeholder="077xxxxxxxx أو +96477xxxxxxxx" value="${escapeHTML(clinic.whatsappPhone || clinic.phone || '')}" class="w-full px-3.5 py-2.5 rounded-xl border text-sm font-en text-right" />
+                <p class="text-[11px] text-slate-500 mt-1">يُعتمد تلقائياً بالصيغة الدولية السليمة (${displayWa ? `<span dir="ltr" class="font-num font-bold text-teal-700">${escapeHTML(displayWa)}</span>` : 'غير محدد'}) في ترويسة الوصولات والوصفات وتوقيع رسائل الواتساب.</p>
               </div>
               <div>
                 <label class="block text-xs font-bold text-slate-700 mb-1">بريد السكرتير</label>
                 <input id="set-sec-email" type="email" required dir="ltr" value="${escapeHTML(clinic.secretaryEmail || '')}" class="w-full px-3.5 py-2.5 rounded-xl border text-sm font-en" />
               </div>
               <div>
-                <label class="block text-xs font-bold text-slate-700 mb-1">كلمة مرور السكرتير</label>
-                <input id="set-sec-pass" required dir="ltr" value="${escapeHTML(clinic.secretaryPassword || '')}" class="w-full px-3.5 py-2.5 rounded-xl border text-sm font-en" />
+                <label class="block text-xs font-bold text-slate-700 mb-1">كلمة مرور السكرتير الجديدة (اختياري)</label>
+                <input id="set-sec-pass" type="password" minlength="6" dir="ltr" placeholder="اتركه فارغاً للإبقاء على كلمة المرور الحالية" class="w-full px-3.5 py-2.5 rounded-xl border text-sm font-en text-right" />
               </div>
               <button type="submit" class="w-full py-2.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-sm transition">حفظ التغييرات</button>
             </form>
@@ -2462,7 +2932,7 @@
 
           <div class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
             <h3 class="font-bold text-slate-900">النسخ الاحتياطي وتصدير التقارير</h3>
-            <p class="text-xs text-slate-500">احفظ نسخة احتياطية كاملة لبيانات عيادتك أو صدّر كشف المرضى لبرنامج Excel.</p>
+            <p class="text-xs text-slate-500">احفظ نسخة احتياطية كاملة لبيانات عيادتك (بدون كلمات المرور) أو صدّر كشف المرضى لبرنامج Excel.</p>
             <div class="space-y-2.5">
               <button onclick="exportClinicJSON()" class="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl">💾 تصدير نسخة احتياطية كاملة (JSON)</button>
               <button onclick="exportPatientsCSV()" class="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl">📊 تصدير سجل المرضى والحسابات (CSV / Excel)</button>
@@ -2480,7 +2950,7 @@
       const p = cData.patients.find(x => x.id === patientId);
       if (!p) return;
       openModal(`
-        <form onsubmit="savePatientAlerts(event, '${patientId}')" class="p-6 space-y-4">
+        <form onsubmit="savePatientAlerts(event, '${escapeAttr(patientId)}')" class="p-6 space-y-4">
           <h3 class="font-bold text-slate-900">التنبيهات الطبية الحرجة — ${escapeHTML(p.name)}</h3>
           <div class="space-y-2">
             ${MEDICAL_ALERTS_LIST.map(a => `
@@ -2497,50 +2967,70 @@
 
     async function savePatientAlerts(e, patientId) {
       e.preventDefault();
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      const p = cData.patients.find(x => x.id === patientId);
-      p.alerts = MEDICAL_ALERTS_LIST.filter(a => document.getElementById('edit-alert-' + a.id)?.checked).map(a => a.id);
-      await syncClinicData(clinic.id);
-      closeModal();
-      showToast('تم تحديث التنبيهات الطبية', 'success');
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const p = cData.patients.find(x => x.id === patientId);
+        if (!p) return;
+        p.alerts = MEDICAL_ALERTS_LIST.filter(a => document.getElementById('edit-alert-' + a.id)?.checked).map(a => a.id);
+        await syncClinicSubPath(clinic.id, ['patients']);
+        closeModal();
+        showToast('تم تحديث التنبيهات الطبية', 'success');
+        render();
+      } catch (err) {
+        console.error('savePatientAlerts error:', err);
+        showToast('تعذر حفظ التنبيهات الطبية', 'error');
+      }
     }
 
     function addDrugToRx(idx) {
+      if (!DENTAL_DRUGS[idx]) return;
       state.rxDraft.push({ ...DENTAL_DRUGS[idx] });
       render();
     }
     function addCustomDrugToRx(e) {
       e.preventDefault();
-      state.rxDraft.push({
-        name: document.getElementById('custom-drug-name').value.trim(),
-        dose: document.getElementById('custom-drug-dose').value.trim()
-      });
+      const name = (document.getElementById('custom-drug-name')?.value || '').trim();
+      const dose = (document.getElementById('custom-drug-dose')?.value || '').trim();
+      if (!name || !dose) return;
+      state.rxDraft.push({ name, dose });
       e.target.reset();
       render();
     }
     function sendRxWhatsApp(patientId) {
       const clinic = getActiveClinicMeta();
+      if (!clinic) return;
       const cData = getActiveClinicData();
       const p = cData.patients.find(x => x.id === patientId);
       if (!p || state.rxDraft.length === 0) return showToast('أضف دواءً للوصفة أولاً', 'warning');
-      const phone = sanitizePhone(p.phone).replace(/^0/, '964');
+      const intlPhone = formatWhatsAppInternational(p.phone);
+      if (!intlPhone) return showToast('رقم هاتف المراجع غير صالح لإرسال رسالة واتساب', 'error');
       const drugsText = state.rxDraft.map((d, i) => `${i + 1}. *${d.name}*\n   الجرعة: ${d.dose}`).join('\n');
       const waPhone = getClinicWhatsAppPhone(clinic);
       const signature = waPhone ? `\n📞 للتواصل والاستفسار (واتساب العيادة): ${waPhone}` : '';
       const msg = `💊 *وصفة طبية — ${clinic.name}*\nالمراجع: ${p.name}\nالتاريخ: ${todayISO()}\n\n${drugsText}\n\nنتمنى لكم الشفاء العاجل 🦷${signature}`;
-      window.open(`https://wa.me/${phone}?text=${encodeURIComponent(msg)}`, '_blank');
+      window.open(`https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`, '_blank', 'noopener,noreferrer');
     }
 
     async function handleGalleryUpload(input, patientId) {
       const file = input.files?.[0];
       if (!file) return;
       try {
+        if (!file.type || !file.type.startsWith('image/')) {
+          showToast('يرجى اختيار ملف صورة صالح فقط', 'error');
+          return;
+        }
         const compressed = await compressImageFile(file);
+        if (!isSafeImageDataURL(compressed)) {
+          showToast('صيغة الصورة غير مدعومة', 'error');
+          return;
+        }
         const clinic = getActiveClinicMeta();
+        if (!clinic) return;
         const cData = getActiveClinicData();
         const p = cData.patients.find(x => x.id === patientId);
+        if (!p) return;
         if (!p.gallery) p.gallery = [];
         p.gallery.unshift({
           id: 'img-' + Date.now(),
@@ -2549,31 +3039,43 @@
           date: todayISO(),
           data: compressed
         });
-        await syncClinicData(clinic.id);
+        await syncClinicSubPath(clinic.id, ['patients']);
         showToast('تم حفظ الصورة سحابياً بنجاح', 'success');
         render();
       } catch (err) {
+        console.error('handleGalleryUpload error:', err);
         showToast('تعذر معالجة الصورة', 'error');
+      } finally {
+        if (input) input.value = '';
       }
     }
 
     async function deleteGalleryItem(patientId, imgId) {
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      const p = cData.patients.find(x => x.id === patientId);
-      p.gallery = (p.gallery || []).filter(g => g.id !== imgId);
-      await syncClinicData(clinic.id);
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const p = cData.patients.find(x => x.id === patientId);
+        if (!p) return;
+        p.gallery = (p.gallery || []).filter(g => g.id !== imgId);
+        await syncClinicSubPath(clinic.id, ['patients']);
+        render();
+      } catch (err) {
+        console.error('deleteGalleryItem error:', err);
+        showToast('تعذر حذف الصورة', 'error');
+      }
     }
 
     function openToothModal(patientId, toothNum) {
       const cData = getActiveClinicData();
       const p = cData.patients.find(x => x.id === patientId);
-      const ex = p.teeth?.[toothNum] || { status: 'healthy', cost: 0, doctorId: cData.doctors[0]?.id, note: '' };
+      if (!p) return;
+      const safeTooth = escapeAttr(toothNum);
+      const ex = p.teeth?.[safeTooth] || { status: 'healthy', cost: 0, doctorId: cData.doctors[0]?.id, note: '' };
       openModal(`
-        <form onsubmit="saveToothTreatment(event, '${patientId}', '${toothNum}')" class="p-6 space-y-3.5">
+        <form onsubmit="saveToothTreatment(event, '${escapeAttr(patientId)}', '${safeTooth}')" class="p-6 space-y-3.5">
           <div class="flex justify-between items-center border-b pb-3">
-            <h3 class="font-bold text-slate-900">تحديث السن #${toothNum}</h3>
+            <h3 class="font-bold text-slate-900">تحديث السن #${escapeHTML(safeTooth)}</h3>
             <button type="button" onclick="closeModal()" class="text-slate-400">✕</button>
           </div>
           <select id="tooth-status" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold">
@@ -2582,12 +3084,12 @@
           <div class="grid grid-cols-2 gap-3">
             <div>
               <label class="block text-xs font-bold text-slate-600 mb-1">كلفة العلاج (د.ع)</label>
-              <input id="tooth-cost" type="text" inputmode="numeric" value="${ex.cost || 0}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num" />
+              <input id="tooth-cost" type="text" inputmode="numeric" value="${sanitizeNumber(ex.cost)}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num" />
             </div>
             <div>
               <label class="block text-xs font-bold text-slate-600 mb-1">الطبيب المعالج</label>
               <select id="tooth-doc" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
-                ${cData.doctors.map(d => `<option value="${d.id}" ${ex.doctorId === d.id ? 'selected' : ''}>${escapeHTML(d.name)}</option>`).join('')}
+                ${cData.doctors.map(d => `<option value="${escapeAttr(d.id)}" ${ex.doctorId === d.id ? 'selected' : ''}>${escapeHTML(d.name)}</option>`).join('')}
               </select>
             </div>
           </div>
@@ -2598,7 +3100,7 @@
           <textarea id="tooth-note" rows="2" placeholder="ملاحظات الطبيب..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">${escapeHTML(ex.note || '')}</textarea>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
             <button type="submit" class="w-full py-2.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-sm transition">حفظ العلاج</button>
-            <button type="button" onclick="saveAndSendToothToPrintQueue('${patientId}', '${toothNum}')" class="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition">
+            <button type="button" onclick="saveAndSendToothToPrintQueue('${escapeAttr(patientId)}', '${safeTooth}')" class="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition">
               <i class="fa-solid fa-print text-teal-400"></i>
               <span>إرسال للطباعة عند السكرتير</span>
             </button>
@@ -2609,20 +3111,21 @@
 
     async function persistToothTreatmentData(patientId, toothNum) {
       const clinic = getActiveClinicMeta();
+      if (!clinic) return null;
       const cData = getActiveClinicData();
       const p = cData.patients.find(x => x.id === patientId);
       if (!p) return null;
       if (!p.teeth) p.teeth = {};
       const oldCost = sanitizeNumber(p.teeth[toothNum]?.cost);
-      const statusKey = document.getElementById('tooth-status').value;
-      const newCost = sanitizeNumber(document.getElementById('tooth-cost').value);
-      const paidNow = sanitizeNumber(document.getElementById('tooth-paid-now').value);
-      const doctorId = document.getElementById('tooth-doc').value;
-      const note = document.getElementById('tooth-note').value.trim();
+      const statusKey = document.getElementById('tooth-status')?.value || 'healthy';
+      const newCost = sanitizeNumber(document.getElementById('tooth-cost')?.value);
+      const paidNow = sanitizeNumber(document.getElementById('tooth-paid-now')?.value);
+      const doctorId = document.getElementById('tooth-doc')?.value || cData.doctors[0]?.id || '';
+      const note = (document.getElementById('tooth-note')?.value || '').trim();
       const diff = newCost - oldCost;
 
       p.teeth[toothNum] = {
-        status: statusKey,
+        status: TOOTH_STATUSES[statusKey] ? statusKey : 'healthy',
         cost: newCost,
         doctorId,
         date: todayISO(),
@@ -2637,7 +3140,7 @@
       const todayApt = cData.appointments.find(a => a.patientId === patientId && a.date === todayISO());
       if (todayApt) todayApt.treatmentCostToday = Math.max(0, sanitizeNumber(todayApt.treatmentCostToday) + diff);
 
-      await syncClinicData(clinic.id);
+      await syncClinicSubPath(clinic.id, ['patients', 'appointments']);
       const docObj = cData.doctors.find(d => d.id === doctorId);
       return {
         clinic,
@@ -2652,40 +3155,59 @@
 
     async function saveToothTreatment(e, patientId, toothNum) {
       e.preventDefault();
-      await persistToothTreatmentData(patientId, toothNum);
-      closeModal();
-      showToast(`تم حفظ علاج السن #${toothNum}`, 'success');
-      render();
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const res = await persistToothTreatmentData(patientId, toothNum);
+        if (!res) return;
+        closeModal();
+        showToast(`تم حفظ علاج السن #${toothNum}`, 'success');
+        render();
+      } catch (err) {
+        console.error('saveToothTreatment error:', err);
+        showToast('تعذر حفظ علاج السن', 'error');
+      } finally {
+        state.submittingAction = false;
+      }
     }
 
     async function saveAndSendToothToPrintQueue(patientId, toothNum) {
-      const result = await persistToothTreatmentData(patientId, toothNum);
-      if (!result) return;
-      const { clinic, patient, statusKey, newCost, paidNow, note, doctorName } = result;
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const result = await persistToothTreatmentData(patientId, toothNum);
+        if (!result) return;
+        const { clinic, patient, statusKey, newCost, paidNow, note, doctorName } = result;
 
-      await enqueuePrintJob(clinic.id, {
-        type: 'treatment',
-        typeLabel: 'وصل علاج',
-        patientId: patient.id,
-        patientName: patient.name,
-        patientPhone: patient.phone || '',
-        doctorName,
-        toothNum: String(toothNum),
-        treatmentStatus: statusKey,
-        treatmentLabel: TOOTH_STATUSES[statusKey]?.label || statusKey,
-        treatmentNote: note,
-        cost: newCost,
-        paidNow,
-        totalCost: sanitizeNumber(patient.totalCost),
-        totalPaid: sanitizeNumber(patient.paid),
-        remaining: Math.max(0, sanitizeNumber(patient.totalCost) - sanitizeNumber(patient.paid)),
-        date: todayISO(),
-        time: new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' })
-      });
+        await enqueuePrintJob(clinic.id, {
+          type: 'treatment',
+          typeLabel: 'وصل علاج',
+          patientId: patient.id,
+          patientName: patient.name,
+          patientPhone: patient.phone || '',
+          doctorName,
+          toothNum: String(toothNum),
+          treatmentStatus: statusKey,
+          treatmentLabel: TOOTH_STATUSES[statusKey]?.label || statusKey,
+          treatmentNote: note,
+          cost: newCost,
+          paidNow,
+          totalCost: sanitizeNumber(patient.totalCost),
+          totalPaid: sanitizeNumber(patient.paid),
+          remaining: Math.max(0, sanitizeNumber(patient.totalCost) - sanitizeNumber(patient.paid)),
+          date: todayISO(),
+          time: new Date().toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' })
+        });
 
-      closeModal();
-      showToast(`تم حفظ علاج السن #${toothNum} وإرساله للطباعة عند السكرتير ✅`, 'success');
-      render();
+        closeModal();
+        showToast(`تم حفظ علاج السن #${toothNum} وإرساله للطباعة عند السكرتير ✅`, 'success');
+        render();
+      } catch (err) {
+        console.error('saveAndSendToothToPrintQueue error:', err);
+        showToast('تعذر حفظ وإرسال طلب الطباعة', 'error');
+      } finally {
+        setTimeout(() => { state.submittingAction = false; }, 400);
+      }
     }
 
     function openAddPaymentModal(patientId) {
@@ -2694,7 +3216,7 @@
       if (!p) return;
       const rem = Math.max(0, sanitizeNumber(p.totalCost) - sanitizeNumber(p.paid));
       openModal(`
-        <form onsubmit="savePayment(event, '${patientId}')" class="p-6 space-y-4">
+        <form onsubmit="savePayment(event, '${escapeAttr(patientId)}')" class="p-6 space-y-4">
           <div class="flex justify-between items-center border-b pb-3">
             <h3 class="font-bold text-slate-900">استلام دفعة — ${escapeHTML(p.name)}</h3>
             <button type="button" onclick="closeModal()" class="text-slate-400">✕</button>
@@ -2709,18 +3231,29 @@
 
     async function savePayment(e, patientId) {
       e.preventDefault();
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      const p = cData.patients.find(x => x.id === patientId);
-      const amount = sanitizeNumber(document.getElementById('pay-amount').value);
-      const note = document.getElementById('pay-note').value.trim();
-      p.paid = sanitizeNumber(p.paid) + amount;
-      if (p.paid > sanitizeNumber(p.totalCost)) p.totalCost = p.paid;
-      p.payments.push({ id: 'pay-' + Date.now(), date: todayISO(), amount, type: 'installment', doctorId: cData.doctors[0]?.id, note });
-      await syncClinicData(clinic.id);
-      closeModal();
-      showToast(`تم تسجيل دفعة ${formatIQDPlain(amount)}`, 'success');
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const p = cData.patients.find(x => x.id === patientId);
+        if (!p) return;
+        const amount = sanitizeNumber(document.getElementById('pay-amount')?.value);
+        if (amount <= 0) {
+          showToast('يرجى إدخال مبلغ دفعة أكبر من صفر', 'warning');
+          return;
+        }
+        const note = (document.getElementById('pay-note')?.value || '').trim();
+        p.paid = sanitizeNumber(p.paid) + amount;
+        if (p.paid > sanitizeNumber(p.totalCost)) p.totalCost = p.paid;
+        p.payments.push({ id: 'pay-' + Date.now(), date: todayISO(), amount, type: 'installment', doctorId: cData.doctors[0]?.id || '', note });
+        await syncClinicSubPath(clinic.id, ['patients']);
+        closeModal();
+        showToast(`تم تسجيل دفعة ${formatIQDPlain(amount)}`, 'success');
+        render();
+      } catch (err) {
+        console.error('savePayment error:', err);
+        showToast('تعذر تسجيل الدفعة', 'error');
+      }
     }
 
     function openAddExpenseModal() {
@@ -2739,27 +3272,44 @@
 
     async function saveExpense(e) {
       e.preventDefault();
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      cData.expenses.unshift({
-        id: 'exp-' + Date.now(),
-        date: todayISO(),
-        category: document.getElementById('exp-cat').value,
-        amount: sanitizeNumber(document.getElementById('exp-amount').value),
-        note: document.getElementById('exp-note').value.trim()
-      });
-      await syncClinicData(clinic.id);
-      closeModal();
-      showToast('تم تسجيل المصروف وتحديث صافي الربح', 'success');
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const amount = sanitizeNumber(document.getElementById('exp-amount')?.value);
+        if (amount <= 0) {
+          showToast('يرجى إدخال مبلغ مصروف صحيح', 'warning');
+          return;
+        }
+        cData.expenses.unshift({
+          id: 'exp-' + Date.now(),
+          date: todayISO(),
+          category: document.getElementById('exp-cat')?.value || 'أخرى',
+          amount,
+          note: (document.getElementById('exp-note')?.value || '').trim()
+        });
+        await syncClinicSubPath(clinic.id, ['expenses']);
+        closeModal();
+        showToast('تم تسجيل المصروف وتحديث صافي الربح', 'success');
+        render();
+      } catch (err) {
+        console.error('saveExpense error:', err);
+        showToast('تعذر تسجيل المصروف', 'error');
+      }
     }
 
     async function deleteExpense(id) {
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      cData.expenses = cData.expenses.filter(e => e.id !== id);
-      await syncClinicData(clinic.id);
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        cData.expenses = cData.expenses.filter(e => e.id !== id);
+        await syncClinicSubPath(clinic.id, ['expenses']);
+        render();
+      } catch (err) {
+        console.error('deleteExpense error:', err);
+        showToast('تعذر حذف المصروف', 'error');
+      }
     }
 
     function openAddLabModal() {
@@ -2780,29 +3330,45 @@
 
     async function saveLabOrder(e) {
       e.preventDefault();
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      cData.labs.unshift({
-        id: 'lab-' + Date.now(),
-        patientName: document.getElementById('lab-patient').value.trim(),
-        labName: document.getElementById('lab-name').value.trim(),
-        caseType: document.getElementById('lab-case').value.trim(),
-        sentDate: todayISO(),
-        dueDate: document.getElementById('lab-due').value,
-        cost: sanitizeNumber(document.getElementById('lab-cost').value),
-        status: 'in_progress'
-      });
-      await syncClinicData(clinic.id);
-      closeModal();
-      showToast('تمت إضافة طلب المختبر', 'success');
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        cData.labs.unshift({
+          id: 'lab-' + Date.now(),
+          patientName: (document.getElementById('lab-patient')?.value || '').trim(),
+          labName: (document.getElementById('lab-name')?.value || '').trim(),
+          caseType: (document.getElementById('lab-case')?.value || '').trim(),
+          sentDate: todayISO(),
+          dueDate: document.getElementById('lab-due')?.value || addDays(todayISO(), 4),
+          cost: sanitizeNumber(document.getElementById('lab-cost')?.value),
+          status: 'in_progress'
+        });
+        await syncClinicSubPath(clinic.id, ['labs']);
+        closeModal();
+        showToast('تمت إضافة طلب المختبر', 'success');
+        render();
+      } catch (err) {
+        console.error('saveLabOrder error:', err);
+        showToast('تعذر حفظ طلب المختبر', 'error');
+      }
     }
 
     async function updateLabStatus(id, st) {
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      const l = cData.labs.find(x => x.id === id);
-      if (l) { l.status = st; await syncClinicData(clinic.id); render(); }
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const l = cData.labs.find(x => x.id === id);
+        if (l) {
+          l.status = st;
+          await syncClinicSubPath(clinic.id, ['labs']);
+          render();
+        }
+      } catch (err) {
+        console.error('updateLabStatus error:', err);
+        showToast('تعذر تحديث حالة طلب المختبر', 'error');
+      }
     }
 
     function openAddDoctorModal() {
@@ -2819,18 +3385,24 @@
 
     async function saveNewDoctor(e) {
       e.preventDefault();
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      cData.doctors.push({
-        id: 'doc-' + Date.now(),
-        name: document.getElementById('doc-name').value.trim(),
-        specialty: document.getElementById('doc-spec').value.trim(),
-        percentage: Math.min(100, sanitizeNumber(document.getElementById('doc-perc').value, 40))
-      });
-      await syncClinicData(clinic.id);
-      closeModal();
-      showToast('تمت إضافة الطبيب بنجاح', 'success');
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        cData.doctors.push({
+          id: 'doc-' + Date.now(),
+          name: (document.getElementById('doc-name')?.value || '').trim(),
+          specialty: (document.getElementById('doc-spec')?.value || '').trim(),
+          percentage: Math.min(100, sanitizeNumber(document.getElementById('doc-perc')?.value, 40))
+        });
+        await syncClinicSubPath(clinic.id, ['doctors']);
+        closeModal();
+        showToast('تمت إضافة الطبيب بنجاح', 'success');
+        render();
+      } catch (err) {
+        console.error('saveNewDoctor error:', err);
+        showToast('تعذر إضافة الطبيب', 'error');
+      }
     }
 
     function openAddInventoryModal() {
@@ -2850,50 +3422,109 @@
 
     async function saveInventoryItem(e) {
       e.preventDefault();
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      cData.inventory.unshift({
-        id: 'inv-' + Date.now(),
-        name: document.getElementById('inv-name').value.trim(),
-        qty: sanitizeNumber(document.getElementById('inv-qty').value),
-        minQty: sanitizeNumber(document.getElementById('inv-min').value),
-        unit: document.getElementById('inv-unit').value.trim()
-      });
-      await syncClinicData(clinic.id);
-      closeModal();
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        cData.inventory.unshift({
+          id: 'inv-' + Date.now(),
+          name: (document.getElementById('inv-name')?.value || '').trim(),
+          qty: sanitizeNumber(document.getElementById('inv-qty')?.value),
+          minQty: sanitizeNumber(document.getElementById('inv-min')?.value),
+          unit: (document.getElementById('inv-unit')?.value || '').trim()
+        });
+        await syncClinicSubPath(clinic.id, ['inventory']);
+        closeModal();
+        render();
+      } catch (err) {
+        console.error('saveInventoryItem error:', err);
+        showToast('تعذر حفظ المادة في المخزن', 'error');
+      }
     }
 
     async function adjustInventory(id, delta) {
-      const clinic = getActiveClinicMeta();
-      const cData = getActiveClinicData();
-      const item = cData.inventory.find(i => i.id === id);
-      if (!item) return;
-      item.qty = Math.max(0, sanitizeNumber(item.qty) + delta);
-      await syncClinicData(clinic.id);
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const cData = getActiveClinicData();
+        const item = cData.inventory.find(i => i.id === id);
+        if (!item) return;
+        item.qty = Math.max(0, sanitizeNumber(item.qty) + delta);
+        await syncClinicSubPath(clinic.id, ['inventory']);
+        render();
+      } catch (err) {
+        console.error('adjustInventory error:', err);
+        showToast('تعذر تحديث كمية المخزن', 'error');
+      }
     }
 
     async function saveClinicSettings(e) {
       e.preventDefault();
-      const clinic = getActiveClinicMeta();
-      clinic.name = document.getElementById('set-clinic-name').value.trim();
-      clinic.whatsappPhone = sanitizePhone(document.getElementById('set-whatsapp-phone').value);
-      clinic.secretaryEmail = document.getElementById('set-sec-email').value.trim().toLowerCase();
-      clinic.secretaryPassword = document.getElementById('set-sec-pass').value.trim();
-      await syncClinicMeta(clinic);
-      showToast('تم حفظ الإعدادات ورقم الواتساب سحابياً بنجاح', 'success');
-      render();
+      try {
+        const clinic = getActiveClinicMeta();
+        if (!clinic) return;
+        const name = (document.getElementById('set-clinic-name')?.value || '').trim();
+        const rawWa = (document.getElementById('set-whatsapp-phone')?.value || '').trim();
+        const secEmail = (document.getElementById('set-sec-email')?.value || '').trim().toLowerCase();
+        const newSecPass = (document.getElementById('set-sec-pass')?.value || '').trim();
+
+        if (!name || !secEmail) {
+          showToast('يرجى إدخال اسم العيادة وبريد السكرتير', 'warning');
+          return;
+        }
+        if (secEmail === (clinic.email || '').toLowerCase()) {
+          showToast('لا يمكن أن يطابق بريد السكرتير بريد الطبيب', 'error');
+          return;
+        }
+        const conflict = Object.values(state.clinicsMap).some(c =>
+          c.id !== clinic.id && ((c.email || '').toLowerCase() === secEmail || (c.secretaryEmail || '').toLowerCase() === secEmail)
+        );
+        if (conflict) {
+          showToast('بريد السكرتير مستخدم لعيادة أخرى', 'error');
+          return;
+        }
+
+        let normalizedWa = '';
+        if (rawWa) {
+          const intl = formatWhatsAppInternational(rawWa);
+          if (!intl) {
+            showToast('صيغة رقم واتساب العيادة غير صحيحة (مثال: 077xxxxxxxx أو +96477xxxxxxxx)', 'error');
+            return;
+          }
+          normalizedWa = '+' + intl;
+        }
+
+        clinic.name = name;
+        clinic.whatsappPhone = normalizedWa;
+        clinic.secretaryEmail = secEmail;
+        if (newSecPass) {
+          if (newSecPass.length < 6) {
+            showToast('كلمة مرور السكرتير يجب أن تكون 6 أحرف على الأقل', 'warning');
+            return;
+          }
+          clinic.secretaryPassword = await hashSecret(newSecPass);
+        }
+
+        await syncClinicMeta(clinic);
+        showToast('تم حفظ الإعدادات ورقم الواتساب سحابياً بنجاح', 'success');
+        render();
+      } catch (err) {
+        console.error('saveClinicSettings error:', err);
+        showToast('تعذر حفظ إعدادات العيادة', 'error');
+      }
     }
 
     function exportClinicJSON() {
       const clinic = getActiveClinicMeta();
+      if (!clinic) return;
       const cData = getActiveClinicData();
-      const blob = new Blob([JSON.stringify({ meta: clinic, data: cData }, null, 2)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify({ meta: stripMetaCredentials(clinic), data: cData }, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = `mina-os-backup-${todayISO()}.json`;
       a.click();
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 1500);
       showToast('تم تحميل النسخة الاحتياطية بنجاح', 'success');
     }
 
@@ -2901,35 +3532,44 @@
       const cData = getActiveClinicData();
       const header = ['الاسم', 'الهاتف', 'الكلفة الكلية', 'الواصل', 'المتبقي'];
       const rows = cData.patients.map(p => [p.name, p.phone, p.totalCost, p.paid, Math.max(0, sanitizeNumber(p.totalCost) - sanitizeNumber(p.paid))]);
-      const csv = '\uFEFF' + [header, ...rows].map(r => r.map(x => `"${String(x || '').replace(/"/g, '""')}"`).join(',')).join('\n');
+      const csv = '\uFEFF' + [header, ...rows].map(r => r.map(x => `"${String(x ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = `mina-os-patients-${todayISO()}.csv`;
       a.click();
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 1500);
       showToast('تم تصدير ملف Excel (CSV) بنجاح', 'success');
     }
 
     function shareReceiptWhatsApp(patientId) {
       const clinic = getActiveClinicMeta();
+      if (!clinic) return;
       const cData = getActiveClinicData();
       const p = cData.patients.find(x => x.id === patientId);
       if (!p) return;
+      const intlPhone = formatWhatsAppInternational(p.phone);
+      if (!intlPhone) return showToast('رقم هاتف المراجع غير صالح لإرسال رسالة واتساب', 'error');
       const rem = Math.max(0, sanitizeNumber(p.totalCost) - sanitizeNumber(p.paid));
-      const phone = sanitizePhone(p.phone).replace(/^0/, '964');
       const waPhone = getClinicWhatsAppPhone(clinic);
       const signature = waPhone ? `\n📞 للتواصل (واتساب العيادة): ${waPhone}` : '';
       const text = `🧾 *وصل حساب — ${clinic.name}*\nالمراجع: ${p.name}\nالكلفة الكلية: ${formatIQDPlain(p.totalCost)}\nالواصل: ${formatIQDPlain(p.paid)}\nالمتبقي: ${formatIQDPlain(rem)}\nشكراً لثقتكم بنا 🦷${signature}`;
-      window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, '_blank');
+      window.open(`https://wa.me/${intlPhone}?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
     }
 
-    function sendWhatsAppReminder(phone, name, date, time, clinicName) {
-      const clean = sanitizePhone(phone).replace(/^0/, '964');
+    function sendWhatsAppReminderByApt(aptId) {
       const clinic = getActiveClinicMeta();
+      if (!clinic) return;
+      const cData = getActiveClinicData();
+      const apt = cData.appointments.find(a => a.id === aptId);
+      if (!apt) return;
+      const intlPhone = formatWhatsAppInternational(apt.phone);
+      if (!intlPhone) return showToast('رقم هاتف المراجع غير صالح لإرسال رسالة واتساب', 'error');
       const waPhone = getClinicWhatsAppPhone(clinic);
       const signature = waPhone ? `\n📞 للتواصل أو تعديل الموعد (واتساب العيادة): ${waPhone}` : '';
-      const msg = `مرحباً ${name} 🌷\nتذكير بموعدكم في *${clinicName}*\n📅 التاريخ: ${date}\n⏰ الوقت: ${time}\nنتمنى لكم دوام الصحة 🦷${signature}`;
-      window.open(`https://wa.me/${clean}?text=${encodeURIComponent(msg)}`, '_blank');
+      const msg = `مرحباً ${apt.patientName} 🌷\nتذكير بموعدكم في *${clinic.name}*\n📅 التاريخ: ${apt.date}\n⏰ الوقت: ${apt.time}\nنتمنى لكم دوام الصحة 🦷${signature}`;
+      window.open(`https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`, '_blank', 'noopener,noreferrer');
     }
 
     // =========================================================================
@@ -2957,26 +3597,33 @@
       `;
     }
 
-    function handleSuperAdminLogin(e) {
+    async function handleSuperAdminLogin(e) {
       e.preventDefault();
-      const email = document.getElementById('sa-email').value.trim().toLowerCase();
-      const pass = document.getElementById('sa-pass').value;
-      if (email === SUPER_ADMIN_EMAIL && pass === SUPER_ADMIN_PASS) {
-        saveSession({ role: 'superadmin' });
-        showToast('أهلاً بك في لوحة الإدارة العليا', 'success');
-        render();
-      } else {
-        showToast('بيانات الإدارة العليا غير صحيحة', 'error');
+      try {
+        const email = (document.getElementById('sa-email')?.value || '').trim().toLowerCase();
+        const pass = document.getElementById('sa-pass')?.value || '';
+        if (email === SUPER_ADMIN_EMAIL && await verifySecret(pass, state.superAdminHash)) {
+          detachClinicListeners();
+          saveSession({ role: 'superadmin' });
+          showToast('أهلاً بك في لوحة الإدارة العليا', 'success');
+          render();
+        } else {
+          showToast('بيانات الإدارة العليا غير صحيحة', 'error');
+        }
+      } catch (err) {
+        console.error('handleSuperAdminLogin error:', err);
+        showToast('تعذر تسجيل الدخول', 'error');
       }
     }
 
     function returnToPublicClinics() {
-      saveSession(null);
+      logout();
       history.replaceState({}, document.title, window.location.pathname);
       render();
     }
 
     function renderSuperAdminApp() {
+      if (!assertSuperAdmin()) { logout(); return ''; }
       const clinics = Object.values(state.clinicsMap);
       const activeCount = clinics.filter(c => c.status === 'active' && daysRemaining(c.expiryDate) >= 0).length;
       const trialCount = clinics.filter(c => c.status === 'trial' && daysRemaining(c.expiryDate) >= 0).length;
@@ -2986,8 +3633,10 @@
       const q = state.adminSearch.trim().toLowerCase();
       const filtered = clinics.filter(c => {
         const ms = state.adminFilter === 'all' || c.status === state.adminFilter;
-        return ms && (!q || (c.name || '').toLowerCase().includes(q) || (c.doctor || '').toLowerCase().includes(q));
+        return ms && (!q || (c.name || '').toLowerCase().includes(q) || (c.doctor || '').toLowerCase().includes(q) || (c.email || '').toLowerCase().includes(q));
       });
+      const visibleClinics = filtered.slice(0, state.adminPageLimit);
+      const remainingClinics = Math.max(0, filtered.length - visibleClinics.length);
 
       const badge = {
         active: `<span class="px-2 py-0.5 rounded-md text-xs font-bold bg-emerald-100 text-emerald-700">نشط</span>`,
@@ -3023,10 +3672,10 @@
 
             <div class="bg-white p-4 rounded-2xl border border-slate-200 flex flex-wrap gap-3 justify-between items-center">
               <div class="flex gap-1.5">
-                ${['all','active','trial','suspended'].map(f => `<button onclick="state.adminFilter='${f}'; render();" class="px-3 py-1.5 rounded-lg text-xs font-bold ${state.adminFilter === f ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600'}">${{all:'الكل',active:'نشط',trial:'تجريبي',suspended:'موقوف'}[f]}</button>`).join('')}
+                ${['all','active','trial','suspended'].map(f => `<button onclick="state.adminFilter='${f}'; state.adminPageLimit=40; render();" class="px-3 py-1.5 rounded-lg text-xs font-bold ${state.adminFilter === f ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600'}">${{all:'الكل',active:'نشط',trial:'تجريبي',suspended:'موقوف'}[f]}</button>`).join('')}
               </div>
               <div class="flex gap-2">
-                <input type="text" value="${escapeHTML(state.adminSearch)}" oninput="state.adminSearch=this.value; render();" placeholder="🔍 بحث..." class="px-3 py-1.5 rounded-xl border text-sm" />
+                <input id="sa-clinic-search" type="text" value="${escapeHTML(state.adminSearch)}" oninput="handleSearchInput('adminSearch', this.value, 'sa-clinic-search')" placeholder="🔍 بحث..." class="px-3 py-1.5 rounded-xl border text-sm" />
                 <button onclick="openAdminAddClinicModal()" class="px-3.5 py-1.5 bg-teal-600 text-white text-xs font-bold rounded-xl">+ إضافة عيادة</button>
               </div>
             </div>
@@ -3037,17 +3686,17 @@
                   <tr><th class="p-4">العيادة</th><th class="p-4">الحالة</th><th class="p-4">الانتهاء</th><th class="p-4">التحكم</th></tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                  ${filtered.map(c => `
+                  ${visibleClinics.length === 0 ? `<tr><td colspan="4" class="p-8 text-center text-slate-400 text-xs">لا توجد عيادات مطابقة.</td></tr>` : visibleClinics.map(c => `
                     <tr>
                       <td class="p-4"><div class="font-bold">${escapeHTML(c.name)}</div><div class="text-xs text-slate-500">${escapeHTML(c.doctor)} • <span class="font-en">${escapeHTML(c.email)}</span></div></td>
                       <td class="p-4">${badge[c.status] || badge.trial}</td>
-                      <td class="p-4 text-xs font-num">${c.expiryDate}</td>
+                      <td class="p-4 text-xs font-num">${escapeHTML(c.expiryDate)}</td>
                       <td class="p-4">
                         <div class="flex flex-wrap gap-1.5">
-                          <button onclick="adminSetClinic('${c.id}','active',30)" class="px-2.5 py-1 bg-emerald-600 text-white text-[11px] font-bold rounded-lg">تفعيل 30 يوم</button>
-                          <button onclick="adminSetClinic('${c.id}','trial',14)" class="px-2.5 py-1 bg-amber-100 text-amber-800 text-[11px] font-bold rounded-lg">+14 يوم</button>
-                          <button onclick="adminToggleSuspend('${c.id}')" class="px-2.5 py-1 bg-slate-100 text-slate-700 text-[11px] font-bold rounded-lg">${c.status === 'suspended' ? 'تفعيل' : 'إيقاف'}</button>
-                          <button onclick="adminDeleteClinic('${c.id}')" class="px-2.5 py-1 bg-rose-50 text-rose-600 text-[11px] font-bold rounded-lg">حذف</button>
+                          <button onclick="adminSetClinic('${escapeAttr(c.id)}','active',30)" class="px-2.5 py-1 bg-emerald-600 text-white text-[11px] font-bold rounded-lg">تفعيل 30 يوم</button>
+                          <button onclick="adminSetClinic('${escapeAttr(c.id)}','trial',14)" class="px-2.5 py-1 bg-amber-100 text-amber-800 text-[11px] font-bold rounded-lg">+14 يوم</button>
+                          <button onclick="adminToggleSuspend('${escapeAttr(c.id)}')" class="px-2.5 py-1 bg-slate-100 text-slate-700 text-[11px] font-bold rounded-lg">${c.status === 'suspended' ? 'تفعيل' : 'إيقاف'}</button>
+                          <button onclick="adminDeleteClinic('${escapeAttr(c.id)}')" class="px-2.5 py-1 bg-rose-50 text-rose-600 text-[11px] font-bold rounded-lg">حذف</button>
                         </div>
                       </td>
                     </tr>
@@ -3055,37 +3704,59 @@
                 </tbody>
               </table>
             </div>
+            ${remainingClinics > 0 ? `
+              <button onclick="state.adminPageLimit += 40; render();" class="w-full py-2.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-bold text-xs rounded-xl">عرض المزيد (متبقي ${remainingClinics} عيادة)</button>
+            ` : ''}
           </main>
         </div>
       `;
     }
 
     async function adminSetClinic(id, status, days) {
-      const c = state.clinicsMap[id];
-      if (!c) return;
-      c.status = status;
-      c.expiryDate = addDays(todayISO(), days);
-      await syncClinicMeta(c);
-      showToast('تم تحديث اشتراك العيادة سحابياً', 'success');
-      render();
+      try {
+        if (!assertSuperAdmin()) return;
+        const c = state.clinicsMap[id];
+        if (!c) return;
+        c.status = status;
+        c.expiryDate = addDays(todayISO(), days);
+        await syncClinicMeta(c);
+        showToast('تم تحديث اشتراك العيادة سحابياً', 'success');
+        render();
+      } catch (err) {
+        console.error('adminSetClinic error:', err);
+        showToast('تعذر تحديث اشتراك العيادة', 'error');
+      }
     }
 
     async function adminToggleSuspend(id) {
-      const c = state.clinicsMap[id];
-      if (!c) return;
-      c.status = c.status === 'suspended' ? 'active' : 'suspended';
-      await syncClinicMeta(c);
-      showToast('تم تغيير حالة العيادة', 'warning');
-      render();
+      try {
+        if (!assertSuperAdmin()) return;
+        const c = state.clinicsMap[id];
+        if (!c) return;
+        c.status = c.status === 'suspended' ? 'active' : 'suspended';
+        await syncClinicMeta(c);
+        showToast('تم تغيير حالة العيادة', 'warning');
+        render();
+      } catch (err) {
+        console.error('adminToggleSuspend error:', err);
+        showToast('تعذر تغيير حالة العيادة', 'error');
+      }
     }
 
     async function adminDeleteClinic(id) {
-      await deleteClinicEverywhere(id);
-      showToast('تم حذف العيادة', 'error');
-      render();
+      try {
+        if (!assertSuperAdmin()) return;
+        await deleteClinicEverywhere(id);
+        showToast('تم حذف العيادة', 'error');
+        render();
+      } catch (err) {
+        console.error('adminDeleteClinic error:', err);
+        showToast('تعذر حذف العيادة', 'error');
+      }
     }
 
     function openAdminAddClinicModal() {
+      if (!assertSuperAdmin()) return;
       openModal(`
         <form onsubmit="adminSaveNewClinic(event)" class="p-6 space-y-3">
           <h3 class="font-bold text-slate-900">إضافة عيادة جديدة</h3>
@@ -3093,7 +3764,7 @@
           <input id="adm-doc" required placeholder="اسم الطبيب" class="w-full px-3.5 py-2 rounded-xl border text-sm" />
           <input id="adm-phone" required dir="ltr" placeholder="077xxxxxxxx" class="w-full px-3.5 py-2 rounded-xl border text-sm font-en" />
           <input id="adm-email" type="email" required dir="ltr" placeholder="email@clinic.iq" class="w-full px-3.5 py-2 rounded-xl border text-sm font-en" />
-          <input id="adm-pass" required dir="ltr" value="123456" class="w-full px-3.5 py-2 rounded-xl border text-sm font-en" />
+          <input id="adm-pass" type="password" required minlength="6" dir="ltr" placeholder="كلمة المرور (6 أحرف فأكثر)" class="w-full px-3.5 py-2 rounded-xl border text-sm font-en" />
           <button type="submit" class="w-full py-2.5 bg-teal-600 text-white font-bold rounded-xl text-sm">إنشاء العيادة</button>
         </form>
       `);
@@ -3101,34 +3772,51 @@
 
     async function adminSaveNewClinic(e) {
       e.preventDefault();
-      const today = todayISO();
-      const email = document.getElementById('adm-email').value.trim().toLowerCase();
-      const pass = document.getElementById('adm-pass').value;
-      const phone = sanitizePhone(document.getElementById('adm-phone').value);
-      const cid = 'clinic_' + Date.now();
-      const newMeta = {
-        id: cid,
-        name: document.getElementById('adm-name').value.trim(),
-        doctor: document.getElementById('adm-doc').value.trim(),
-        phone,
-        whatsappPhone: phone,
-        governorate: 'العراق',
-        email, password: pass,
-        secretaryEmail: 'sec.' + email,
-        secretaryPassword: pass,
-        status: 'active',
-        createdAt: today,
-        expiryDate: addDays(today, 30)
-      };
-      state.clinicDataMap[cid] = normalizeClinicData({
-        doctors: [{ id: 'doc-' + Date.now(), name: newMeta.doctor, specialty: 'طب الأسنان', percentage: 100 }],
-        patients: [], appointments: [], expenses: [], labs: [], inventory: []
-      });
-      await syncClinicMeta(newMeta);
-      await syncClinicData(cid);
-      closeModal();
-      showToast('تمت إضافة العيادة بنجاح', 'success');
-      render();
+      try {
+        if (!assertSuperAdmin()) return;
+        const today = todayISO();
+        const email = (document.getElementById('adm-email')?.value || '').trim().toLowerCase();
+        const secEmail = 'sec.' + email;
+        const pass = document.getElementById('adm-pass')?.value || '';
+        const phone = sanitizePhone(document.getElementById('adm-phone')?.value || '');
+        if (!email || pass.length < 6) {
+          showToast('يرجى إدخال بريد صالح وكلمة مرور من 6 أحرف على الأقل', 'warning');
+          return;
+        }
+        const exists = Object.values(state.clinicsMap).some(c =>
+          (c.email || '').toLowerCase() === email || (c.secretaryEmail || '').toLowerCase() === email || (c.secretaryEmail || '').toLowerCase() === secEmail
+        );
+        if (exists) {
+          showToast('هذا البريد الإلكتروني مسجل مسبقاً', 'error');
+          return;
+        }
+        const hashedPassword = await hashSecret(pass);
+        const cid = 'clinic_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5);
+        const newMeta = {
+          id: cid,
+          name: (document.getElementById('adm-name')?.value || '').trim(),
+          doctor: (document.getElementById('adm-doc')?.value || '').trim(),
+          phone,
+          whatsappPhone: phone,
+          governorate: 'العراق',
+          email,
+          password: hashedPassword,
+          secretaryEmail: secEmail,
+          secretaryPassword: hashedPassword,
+          status: 'active',
+          createdAt: today,
+          expiryDate: addDays(today, 30)
+        };
+        state.clinicDataMap[cid] = createEmptyClinicData(newMeta.doctor);
+        await syncClinicMeta(newMeta);
+        await syncClinicData(cid);
+        closeModal();
+        showToast('تمت إضافة العيادة بنجاح', 'success');
+        render();
+      } catch (err) {
+        console.error('adminSaveNewClinic error:', err);
+        showToast('تعذر إضافة العيادة', 'error');
+      }
     }
 
     // =========================================================================
@@ -3136,7 +3824,7 @@
     // =========================================================================
     function render() {
       const app = document.getElementById('app');
-      if (!state.isReady) return;
+      if (!app || !state.isReady) return;
       if (state.session?.role === 'superadmin') app.innerHTML = renderSuperAdminApp();
       else if (isSuperAdminRoute()) app.innerHTML = renderSuperAdminLoginView();
       else if (state.session?.role === 'doctor') app.innerHTML = renderDoctorApp();
@@ -3145,6 +3833,11 @@
     }
 
     window.addEventListener('hashchange', render);
+    window.addEventListener('beforeunload', detachAllListeners);
+    window.addEventListener('unhandledrejection', (ev) => {
+      console.error('Unhandled Promise Rejection caught:', ev.reason);
+      ev.preventDefault();
+    });
     initRealtimeDatabase();
   </script>
 </body>
