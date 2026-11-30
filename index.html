@@ -295,6 +295,25 @@
       base.setDate(base.getDate() + days);
       return base.toISOString().split('T')[0];
     }
+    function addMonthsISO(dateStr, months = 1) {
+      const raw = String(dateStr || todayISO());
+      const parts = raw.split('-').map(Number);
+      if (parts.length !== 3 || parts.some(isNaN)) {
+        const fallback = todayISO().split('-').map(Number);
+        const totalM = (fallback[1] - 1) + months;
+        const ty = fallback[0] + Math.floor(totalM / 12);
+        const tm = ((totalM % 12) + 12) % 12;
+        const maxD = new Date(Date.UTC(ty, tm + 1, 0)).getUTCDate();
+        return new Date(Date.UTC(ty, tm, Math.min(fallback[2], maxD))).toISOString().split('T')[0];
+      }
+      const [y, m, d] = parts;
+      const totalMonths = (m - 1) + months;
+      const targetYear = y + Math.floor(totalMonths / 12);
+      const targetMonth = ((totalMonths % 12) + 12) % 12;
+      const maxDay = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+      const clampedDay = Math.min(d, maxDay);
+      return new Date(Date.UTC(targetYear, targetMonth, clampedDay)).toISOString().split('T')[0];
+    }
     function daysRemaining(endDateStr) {
       if (!endDateStr) return -1;
       const target = new Date(endDateStr);
@@ -375,6 +394,7 @@
       clinicsMap: {},
       clinicDataMap: {},
       printQueueMap: {},
+      deleteRequestsMap: {},
       superAdminHash: SUPER_ADMIN_PASS_HASH,
       activeListenerId: null,
       activeListenerRef: null,
@@ -382,6 +402,9 @@
       activePrintListenerId: null,
       activePrintListenerRef: null,
       activePrintListenerCb: null,
+      activeDeleteReqListenerId: null,
+      activeDeleteReqListenerRef: null,
+      activeDeleteReqListenerCb: null,
       connectedRef: null,
       connectedCb: null,
       clinicsRef: null,
@@ -391,6 +414,11 @@
       seenPrintJobIds: {},
       printingJobIds: new Set(),
       activePrintModalJobId: null,
+      seenDeleteReqIds: {},
+      processingDeleteReqIds: new Set(),
+      activeDeleteReqModalId: null,
+      seenSubAlertIds: {},
+      activeSubAlertModalId: null,
       submittingAction: false,
       cloudOnline: false,
       session: null,
@@ -423,6 +451,23 @@
       return Object.values(val).filter(Boolean);
     }
 
+    function computeNextFillingSessionDate(fc) {
+      if (!fc) return '';
+      const sessions = toArray(fc.sessions);
+      const totalSessions = Math.max(1, Math.round(sanitizeNumber(fc.totalSessions, 1)));
+      const intervalDays = Math.max(1, Math.round(sanitizeNumber(fc.intervalDays, 7)));
+      if (sessions.length >= totalSessions) return '';
+
+      let latestDate = '';
+      sessions.forEach(s => {
+        if (s && s.date && (!latestDate || String(s.date) > latestDate)) {
+          latestDate = String(s.date);
+        }
+      });
+      const baseDate = latestDate || fc.createdAt || todayISO();
+      return addDays(baseDate, intervalDays);
+    }
+
     function normalizeClinicData(raw) {
       const d = raw || {};
       return {
@@ -440,22 +485,47 @@
         expenses: toArray(d.expenses),
         labs: toArray(d.labs),
         inventory: toArray(d.inventory),
-        installmentPlans: toArray(d.installmentPlans).map(pl => ({
-          ...pl,
-          totalAgreed: sanitizeNumber(pl.totalAgreed, 0),
-          payments: toArray(pl.payments).map(pay => ({
+        installmentPlans: toArray(d.installmentPlans).map(pl => {
+          const payments = toArray(pl.payments).map(pay => ({
             ...pay,
             amount: sanitizeNumber(pay.amount, 0)
-          }))
-        })),
-        fillingCases: toArray(d.fillingCases).map(fc => ({
-          ...fc,
-          totalCost: sanitizeNumber(fc.totalCost, 0),
-          sessions: toArray(fc.sessions).map(sess => ({
+          }));
+          const totalAgreed = sanitizeNumber(pl.totalAgreed, 0);
+          const paidTotal = payments.reduce((s, x) => s + sanitizeNumber(x.amount), 0);
+          const rem = Math.max(0, totalAgreed - paidTotal);
+          const durationMonths = Math.max(1, Math.round(sanitizeNumber(pl.durationMonths, 6)));
+          const fallbackMonthly = rem > 0 ? Math.round(rem / durationMonths) : Math.round(totalAgreed / durationMonths);
+          const monthlyAmount = sanitizeNumber(pl.monthlyAmount, fallbackMonthly);
+          const fallbackDue = rem > 0 ? addMonthsISO(pl.createdAt || todayISO(), 1) : '';
+          return {
+            ...pl,
+            totalAgreed,
+            durationMonths,
+            monthlyAmount,
+            nextDueDate: rem <= 0 ? '' : (pl.nextDueDate || fallbackDue),
+            payments
+          };
+        }),
+        fillingCases: toArray(d.fillingCases).map(fc => {
+          const sessions = toArray(fc.sessions).map(sess => ({
             ...sess,
             amountPaid: sanitizeNumber(sess.amountPaid, 0)
-          }))
-        }))
+          }));
+          const totalCost = sanitizeNumber(fc.totalCost, 0);
+          const totalSessions = Math.max(1, Math.round(sanitizeNumber(fc.totalSessions, Math.max(1, sessions.length || 1))));
+          const sessionAmount = sanitizeNumber(fc.sessionAmount, totalSessions > 0 ? Math.round(totalCost / totalSessions) : 0);
+          const intervalDays = Math.max(1, Math.round(sanitizeNumber(fc.intervalDays, 7)));
+          const computedNext = computeNextFillingSessionDate({ ...fc, totalSessions, intervalDays, sessions });
+          return {
+            ...fc,
+            totalCost,
+            totalSessions,
+            sessionAmount,
+            intervalDays,
+            nextSessionDate: sessions.length >= totalSessions ? '' : (fc.nextSessionDate || computedNext),
+            sessions
+          };
+        })
       };
     }
 
@@ -504,7 +574,8 @@
           clinicId: activeCid,
           clinicMeta: safeMeta,
           clinicData: state.clinicDataMap[activeCid] || null,
-          printQueue: state.printQueueMap[activeCid] || {}
+          printQueue: state.printQueueMap[activeCid] || {},
+          deleteRequests: state.deleteRequestsMap[activeCid] || {}
         };
         localStorage.setItem(CACHE_KEY, JSON.stringify(payload));
       } catch (e) {}
@@ -527,6 +598,9 @@
             }
             if (parsed.printQueue) {
               state.printQueueMap[parsed.clinicId] = parsed.printQueue;
+            }
+            if (parsed.deleteRequests) {
+              state.deleteRequestsMap[parsed.clinicId] = parsed.deleteRequests;
             }
           } else {
             localStorage.removeItem(CACHE_KEY);
@@ -626,13 +700,15 @@
       delete state.clinicsMap[clinicId];
       delete state.clinicDataMap[clinicId];
       delete state.printQueueMap[clinicId];
+      delete state.deleteRequestsMap[clinicId];
       saveLocalCache();
       if (rtdb) {
         try {
           await Promise.all([
             rtdb.ref(`${DB_ROOT}/clinics/${clinicId}`).remove(),
             rtdb.ref(`${DB_ROOT}/clinicData/${clinicId}`).remove(),
-            rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}`).remove()
+            rtdb.ref(`${DB_ROOT}/printQueue/${clinicId}`).remove(),
+            rtdb.ref(`${DB_ROOT}/deleteRequests/${clinicId}`).remove()
           ]);
           return true;
         } catch (err) {
@@ -832,6 +908,736 @@
       }
     }
 
+    // =========================================================================
+    // 5B. PATIENT DELETE APPROVAL WORKFLOW (SECRETARY -> FIREBASE -> DOCTOR)
+    // =========================================================================
+    function getPendingDeleteRequests(clinicId) {
+      if (!assertClinicAccess(clinicId)) return [];
+      const map = state.deleteRequestsMap[clinicId] || {};
+      return Object.values(map)
+        .filter(r => r && r.status === 'pending' && !state.processingDeleteReqIds.has(r.id))
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    }
+
+    function hasPendingDeleteRequest(clinicId, patientId) {
+      if (!clinicId || !patientId) return false;
+      return getPendingDeleteRequests(clinicId).some(r => r.patientId === patientId);
+    }
+
+    function openRequestPatientDeleteModal(patientId) {
+      try {
+        if (state.session?.role !== 'secretary') {
+          showToast('إرسال طلب الحذف متاح من واجهة السكرتير', 'warning');
+          return;
+        }
+        const clinic = getActiveClinicMeta();
+        if (!clinic || !assertClinicAccess(clinic.id)) return;
+        const cData = getActiveClinicData();
+        const p = cData.patients.find(x => x.id === patientId);
+        if (!p) {
+          showToast('لم يتم العثور على سجل المريض', 'error');
+          return;
+        }
+        if (hasPendingDeleteRequest(clinic.id, p.id)) {
+          showToast('تم إرسال طلب حذف لهذا المريض مسبقاً وبانتظار موافقة الطبيب', 'info');
+          return;
+        }
+        const paid = sanitizeNumber(p.paid, 0);
+        const rem = Math.max(0, sanitizeNumber(p.totalCost, 0) - paid);
+
+        openModal(`
+          <form onsubmit="submitPatientDeleteRequest(event, '${escapeAttr(p.id)}')" class="p-6 space-y-4">
+            <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div class="flex items-center gap-2.5">
+                <div class="w-9 h-9 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+                  <i class="fa-solid fa-trash-can"></i>
+                </div>
+                <div>
+                  <h3 class="font-bold text-slate-900 text-sm sm:text-base">طلب حذف مريض</h3>
+                  <p class="text-[11px] text-slate-500">يُرسل الطلب للطبيب للموافقة قبل الحذف النهائي</p>
+                </div>
+              </div>
+              <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 px-1.5">✕</button>
+            </div>
+
+            <div class="bg-rose-50/70 border border-rose-200 rounded-xl p-3.5 space-y-1.5 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-slate-500">اسم المريض:</span>
+                <strong class="text-slate-900">${escapeHTML(p.name)}</strong>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-slate-500">رقم الهاتف:</span>
+                <strong class="font-en text-slate-800" dir="ltr">${escapeHTML(p.phone || '—')}</strong>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-slate-500">المدفوع / المتبقي:</span>
+                <span>
+                  <strong class="text-emerald-700">${formatIQD(paid)}</strong>
+                  <span class="text-slate-400 mx-1">/</span>
+                  <strong class="${rem > 0 ? 'text-rose-600' : 'text-slate-600'}">${formatIQD(rem)}</strong>
+                </span>
+              </div>
+            </div>
+
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1.5">سبب الحذف (اختياري)</label>
+              <textarea id="del-req-reason" rows="3" placeholder="مثال: انسحاب المريض، إلغاء الموعد، تسجيل مكرر..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:border-rose-500 outline-none text-sm resize-none"></textarea>
+            </div>
+
+            <div class="bg-amber-50 border border-amber-200 rounded-xl p-2.5 text-[11px] text-amber-900 flex items-start gap-2">
+              <i class="fa-solid fa-shield-halved text-amber-600 mt-0.5 shrink-0"></i>
+              <span>لن يتم حذف المريض أو حساباته إلا بعد موافقة الطبيب الصريحة من شاشته.</span>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2.5 pt-1">
+              <button type="submit" class="py-2.5 px-3 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-xs sm:text-sm shadow-sm transition flex items-center justify-center gap-1.5">
+                <i class="fa-solid fa-paper-plane"></i>
+                <span>إرسال طلب الحذف للطبيب</span>
+              </button>
+              <button type="button" onclick="closeModal()" class="py-2.5 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs sm:text-sm transition">
+                إلغاء
+              </button>
+            </div>
+          </form>
+        `);
+        setTimeout(() => { document.getElementById('del-req-reason')?.focus(); }, 60);
+      } catch (err) {
+        console.error('openRequestPatientDeleteModal error:', err);
+        showToast('تعذر فتح نافذة طلب الحذف', 'error');
+      }
+    }
+
+    async function submitPatientDeleteRequest(e, patientId) {
+      e.preventDefault();
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        if (state.session?.role !== 'secretary') {
+          showToast('هذا الإجراء متاح من واجهة السكرتير فقط', 'error');
+          return;
+        }
+        const clinic = getActiveClinicMeta();
+        if (!clinic || !assertClinicAccess(clinic.id)) return;
+        const cData = getActiveClinicData();
+        const p = cData.patients.find(x => x.id === patientId);
+        if (!p) {
+          showToast('سجل المريض غير موجود', 'error');
+          closeModal();
+          return;
+        }
+        if (hasPendingDeleteRequest(clinic.id, p.id)) {
+          showToast('تم إرسال طلب الحذف مسبقاً بانتظار موافقة الطبيب', 'info');
+          closeModal();
+          return;
+        }
+
+        const reason = (document.getElementById('del-req-reason')?.value || '').trim();
+        const totalCost = sanitizeNumber(p.totalCost, 0);
+        const paid = sanitizeNumber(p.paid, 0);
+        const remaining = Math.max(0, totalCost - paid);
+        const reqId = 'del_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+
+        const req = {
+          id: reqId,
+          clinicId: clinic.id,
+          patientId: p.id,
+          patientName: p.name || '',
+          patientPhone: p.phone || '',
+          totalCost,
+          paid,
+          remaining,
+          reason: reason || 'لم يُذكر سبب محدد',
+          requestedBy: 'السكرتير',
+          status: 'pending',
+          createdAt: Date.now()
+        };
+
+        if (!state.deleteRequestsMap[clinic.id]) state.deleteRequestsMap[clinic.id] = {};
+        state.deleteRequestsMap[clinic.id][reqId] = req;
+        saveLocalCache();
+
+        if (rtdb) {
+          try {
+            await rtdb.ref(`${DB_ROOT}/deleteRequests/${clinic.id}/${reqId}`).set(req);
+          } catch (err) {
+            console.error('RTDB deleteRequests push error:', err);
+            showToast('تم حفظ طلب الحذف محلياً (تحقق من الاتصال بالسحابة)', 'warning');
+          }
+        }
+
+        closeModal();
+        showToast('تم إرسال طلب الحذف بانتظار موافقة الطبيب', 'warning');
+        render();
+      } catch (err) {
+        console.error('submitPatientDeleteRequest error:', err);
+        showToast('تعذر إرسال طلب الحذف، يرجى المحاولة مجدداً', 'error');
+      } finally {
+        state.submittingAction = false;
+      }
+    }
+
+    function getDeleteRequestLiveSnapshot(req) {
+      const cData = getActiveClinicData();
+      const livePat = cData.patients.find(p => p.id === req.patientId);
+      const totalCost = livePat ? sanitizeNumber(livePat.totalCost, 0) : sanitizeNumber(req.totalCost, 0);
+      const paid = livePat ? sanitizeNumber(livePat.paid, 0) : sanitizeNumber(req.paid, 0);
+      const remaining = livePat ? Math.max(0, totalCost - paid) : sanitizeNumber(req.remaining, Math.max(0, totalCost - paid));
+      return {
+        patientName: livePat?.name || req.patientName || 'مريض غير معروف',
+        patientPhone: livePat?.phone || req.patientPhone || '—',
+        totalCost,
+        paid,
+        remaining,
+        reason: (req.reason || '').trim() || 'لم يُذكر سبب محدد'
+      };
+    }
+
+    function openDoctorDeleteRequestModal(reqOrId) {
+      if (state.session?.role !== 'doctor') return;
+      const clinic = getActiveClinicMeta();
+      if (!clinic) return;
+      const req = typeof reqOrId === 'string'
+        ? state.deleteRequestsMap[clinic.id]?.[reqOrId]
+        : reqOrId;
+      if (!req || req.status !== 'pending') return;
+
+      state.activeDeleteReqModalId = req.id;
+      const info = getDeleteRequestLiveSnapshot(req);
+      const timeStr = req.createdAt ? new Date(req.createdAt).toLocaleTimeString('ar-IQ', { hour: '2-digit', minute: '2-digit' }) : '';
+
+      openModal(`
+        <div class="p-6 space-y-4">
+          <div class="flex items-start justify-between gap-3 border-b border-rose-100 pb-3.5">
+            <div class="flex items-center gap-3">
+              <div class="w-11 h-11 rounded-2xl bg-rose-600 text-white flex items-center justify-center text-lg shadow-sm shrink-0 animate-pulse">
+                <i class="fa-solid fa-triangle-exclamation"></i>
+              </div>
+              <div>
+                <h3 class="font-extrabold text-rose-950 text-base">طلب حذف مريض — موافقة الطبيب</h3>
+                <p class="text-[11px] text-rose-700 font-semibold mt-0.5">وارد من السكرتير ${timeStr ? `• الساعة ${escapeHTML(timeStr)}` : ''}</p>
+              </div>
+            </div>
+            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 px-1.5 text-sm">✕</button>
+          </div>
+
+          <div class="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-2.5 text-xs sm:text-sm">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-slate-500 font-semibold">اسم المريض:</span>
+              <strong class="text-slate-900 font-extrabold">${escapeHTML(info.patientName)}</strong>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-slate-500 font-semibold">رقم الهاتف:</span>
+              <strong class="font-en text-slate-800" dir="ltr">${escapeHTML(info.patientPhone)}</strong>
+            </div>
+            <div class="grid grid-cols-2 gap-2 pt-1">
+              <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 text-center">
+                <div class="text-[11px] text-emerald-700 font-bold">المبلغ المدفوع</div>
+                <div class="text-sm font-extrabold text-emerald-800 mt-0.5">${formatIQD(info.paid)}</div>
+              </div>
+              <div class="bg-rose-50 border border-rose-200 rounded-xl p-2.5 text-center">
+                <div class="text-[11px] text-rose-700 font-bold">المبلغ المتبقي</div>
+                <div class="text-sm font-extrabold text-rose-700 mt-0.5">${formatIQD(info.remaining)}</div>
+              </div>
+            </div>
+            <div class="bg-amber-50 border border-amber-200 rounded-xl p-3 mt-1">
+              <div class="text-[11px] font-bold text-amber-800 mb-0.5">سبب الحذف:</div>
+              <div class="text-xs sm:text-sm font-semibold text-amber-950">${escapeHTML(info.reason)}</div>
+            </div>
+          </div>
+
+          <div class="bg-rose-50 border border-rose-200 rounded-xl p-3 text-[11px] text-rose-900 leading-relaxed">
+            <strong>تنبيه هام:</strong> عند الضغط على <strong>"موافقة وحذف نهائي"</strong> سيتم تصفير وحذف سجل هذا المريض بالكامل (سجل المرضى، قائمة اليوم والمواعيد، الدفعات والكشفية والصندوق اليومي، الحشوات، الأقساط، وطلبات الطباعة المعلقة) ولا يمكن التراجع.
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+            <button type="button" onclick="approvePatientDeleteRequest('${escapeAttr(req.id)}')" class="py-3 px-4 bg-rose-600 hover:bg-rose-700 text-white font-extrabold rounded-xl text-xs sm:text-sm shadow-md transition flex items-center justify-center gap-1.5">
+              <i class="fa-solid fa-trash-can"></i>
+              <span>موافقة وحذف نهائي</span>
+            </button>
+            <button type="button" onclick="rejectPatientDeleteRequest('${escapeAttr(req.id)}')" class="py-3 px-4 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-bold rounded-xl text-xs sm:text-sm transition flex items-center justify-center gap-1.5">
+              <i class="fa-solid fa-xmark"></i>
+              <span>رفض الطلب</span>
+            </button>
+          </div>
+        </div>
+      `);
+    }
+
+    async function approvePatientDeleteRequest(reqId) {
+      if (state.session?.role !== 'doctor') {
+        showToast('الموافقة على حذف المريض متاحة للطبيب فقط', 'error');
+        return;
+      }
+      const clinic = getActiveClinicMeta();
+      if (!clinic || !assertClinicAccess(clinic.id)) return;
+      if (state.processingDeleteReqIds.has(reqId)) return;
+
+      const req = state.deleteRequestsMap[clinic.id]?.[reqId];
+      if (!req) {
+        if (state.activeDeleteReqModalId === reqId) {
+          state.activeDeleteReqModalId = null;
+          closeModal();
+        }
+        return;
+      }
+
+      state.processingDeleteReqIds.add(reqId);
+      try {
+        const cData = getActiveClinicData();
+        const targetPatientId = req.patientId;
+        const targetName = req.patientName || '';
+
+        // 1. Remove patient (including all payments, consultation ledger, teeth, gallery)
+        cData.patients = (cData.patients || []).filter(p => p.id !== targetPatientId);
+        // 2. Remove all appointments (today's queue & history)
+        cData.appointments = (cData.appointments || []).filter(a => a.patientId !== targetPatientId);
+        // 3. Remove all filling cases
+        cData.fillingCases = (cData.fillingCases || []).filter(fc => fc.patientId !== targetPatientId);
+        // 4. Remove all installment plans
+        cData.installmentPlans = (cData.installmentPlans || []).filter(pl => pl.patientId !== targetPatientId);
+
+        // Clear doctor UI selection if the deleted patient was currently open
+        if (state.selectedPatientId === targetPatientId) {
+          state.selectedPatientId = null;
+          state.rxDraft = [];
+        }
+
+        // Update local waiting counter immediately to stay in sync
+        const today = todayISO();
+        state.lastWaitingCount = cData.appointments.filter(a => a.date === today && a.status === 'waiting').length;
+
+        // 5. Sync cleared clinicData sub-paths to Firebase RTDB immediately
+        await syncClinicSubPath(clinic.id, ['patients', 'appointments', 'installmentPlans', 'fillingCases']);
+
+        // 6. Purge any pending/existing printQueue jobs belonging to this patient
+        const localPq = state.printQueueMap[clinic.id] || {};
+        const pqRemovals = {};
+        Object.entries(localPq).forEach(([jid, job]) => {
+          if (job && job.patientId === targetPatientId) {
+            delete localPq[jid];
+            delete state.seenPrintJobIds[jid];
+            state.printingJobIds.delete(jid);
+            pqRemovals[jid] = null;
+          }
+        });
+        if (rtdb) {
+          try {
+            const pqSnap = await rtdb.ref(`${DB_ROOT}/printQueue/${clinic.id}`).once('value');
+            const pqVal = pqSnap.val() || {};
+            Object.entries(pqVal).forEach(([jid, job]) => {
+              if (job && job.patientId === targetPatientId) {
+                pqRemovals[jid] = null;
+              }
+            });
+            if (Object.keys(pqRemovals).length > 0) {
+              await rtdb.ref(`${DB_ROOT}/printQueue/${clinic.id}`).update(pqRemovals);
+            }
+          } catch (err) {
+            console.error('RTDB purge patient printQueue error:', err);
+          }
+        }
+
+        // 7. Remove this delete request (and any other duplicate requests for the same patient)
+        const delMap = state.deleteRequestsMap[clinic.id] || {};
+        const delRemovals = { [reqId]: null };
+        Object.entries(delMap).forEach(([id, r]) => {
+          if (id === reqId || (r && r.patientId === targetPatientId)) {
+            delete delMap[id];
+            delete state.seenDeleteReqIds[id];
+            delRemovals[id] = null;
+          }
+        });
+        saveLocalCache();
+
+        if (rtdb) {
+          try {
+            await rtdb.ref(`${DB_ROOT}/deleteRequests/${clinic.id}`).update(delRemovals);
+          } catch (err) {
+            console.error('RTDB deleteRequests remove on approve error:', err);
+          }
+        }
+
+        if (state.activeDeleteReqModalId === reqId) {
+          state.activeDeleteReqModalId = null;
+          closeModal();
+        }
+
+        showToast(`✅ تمت الموافقة وحذف المريض (${targetName}) وجميع بياناته وحساباته نهائياً`, 'success');
+        render();
+
+        const nextReqs = getPendingDeleteRequests(clinic.id);
+        if (nextReqs.length > 0) {
+          setTimeout(() => openDoctorDeleteRequestModal(nextReqs[0]), 220);
+        }
+      } catch (err) {
+        console.error('approvePatientDeleteRequest error:', err);
+        showToast('تعذر إتمام حذف المريض، يرجى المحاولة مرة أخرى', 'error');
+      } finally {
+        state.processingDeleteReqIds.delete(reqId);
+      }
+    }
+
+    async function rejectPatientDeleteRequest(reqId) {
+      if (state.session?.role !== 'doctor') {
+        showToast('رفض طلب الحذف متاح للطبيب فقط', 'error');
+        return;
+      }
+      const clinic = getActiveClinicMeta();
+      if (!clinic || !assertClinicAccess(clinic.id)) return;
+      if (state.processingDeleteReqIds.has(reqId)) return;
+
+      const req = state.deleteRequestsMap[clinic.id]?.[reqId];
+      if (!req) {
+        if (state.activeDeleteReqModalId === reqId) {
+          state.activeDeleteReqModalId = null;
+          closeModal();
+        }
+        return;
+      }
+
+      state.processingDeleteReqIds.add(reqId);
+      try {
+        const targetName = req.patientName || '';
+        if (state.deleteRequestsMap[clinic.id]) {
+          delete state.deleteRequestsMap[clinic.id][reqId];
+        }
+        delete state.seenDeleteReqIds[reqId];
+        saveLocalCache();
+
+        if (rtdb) {
+          try {
+            await rtdb.ref(`${DB_ROOT}/deleteRequests/${clinic.id}/${reqId}`).remove();
+          } catch (err) {
+            console.error('RTDB deleteRequests remove on reject error:', err);
+          }
+        }
+
+        if (state.activeDeleteReqModalId === reqId) {
+          state.activeDeleteReqModalId = null;
+          closeModal();
+        }
+
+        showToast(`تم رفض طلب الحذف والإبقاء على بيانات المريض (${targetName}) كما هي`, 'info');
+        render();
+
+        const nextReqs = getPendingDeleteRequests(clinic.id);
+        if (nextReqs.length > 0) {
+          setTimeout(() => openDoctorDeleteRequestModal(nextReqs[0]), 220);
+        }
+      } catch (err) {
+        console.error('rejectPatientDeleteRequest error:', err);
+        showToast('تعذر رفض طلب الحذف', 'error');
+      } finally {
+        state.processingDeleteReqIds.delete(reqId);
+      }
+    }
+
+    function checkAndShowPendingDeleteRequest(clinicId) {
+      if (state.session?.role !== 'doctor' || state.session?.clinicId !== clinicId) return;
+      const clinic = getActiveClinicMeta();
+      if (!clinic || isClinicLocked(clinic)) return;
+
+      const pendingReqs = getPendingDeleteRequests(clinicId);
+      if (pendingReqs.length === 0) {
+        if (state.activeDeleteReqModalId) {
+          state.activeDeleteReqModalId = null;
+          closeModal();
+        }
+        return;
+      }
+
+      const seenKeys = Object.keys(state.seenDeleteReqIds);
+      if (seenKeys.length > 200) {
+        const pendingSet = new Set(pendingReqs.map(r => r.id));
+        seenKeys.forEach(k => { if (!pendingSet.has(k)) delete state.seenDeleteReqIds[k]; });
+      }
+
+      let hasBrandNewReq = false;
+      pendingReqs.forEach(r => {
+        if (!state.seenDeleteReqIds[r.id]) {
+          state.seenDeleteReqIds[r.id] = true;
+          hasBrandNewReq = true;
+        }
+      });
+
+      if (hasBrandNewReq) {
+        playNotificationChime();
+        const newest = pendingReqs[0];
+        showToast(`🗑️ طلب حذف مريض جديد من السكرتير: ${newest.patientName}`, 'warning');
+        openDoctorDeleteRequestModal(newest);
+      }
+    }
+
+    function attachDeleteRequestsListener(clinicId) {
+      if (!rtdb || !clinicId || !assertClinicAccess(clinicId) || state.activeDeleteReqListenerId === clinicId) return;
+      if (state.activeDeleteReqListenerRef && state.activeDeleteReqListenerCb) {
+        state.activeDeleteReqListenerRef.off('value', state.activeDeleteReqListenerCb);
+      }
+      state.activeDeleteReqListenerId = clinicId;
+
+      const ref = rtdb.ref(`${DB_ROOT}/deleteRequests/${clinicId}`);
+      const cb = (snap) => {
+        if (state.session?.clinicId !== clinicId) return;
+        const val = snap.val() || {};
+        const pendingOnly = {};
+        Object.entries(val).forEach(([k, v]) => {
+          if (v && v.status === 'pending') pendingOnly[k] = v;
+        });
+        state.deleteRequestsMap[clinicId] = pendingOnly;
+        saveLocalCache();
+        if (state.session?.role === 'doctor') {
+          checkAndShowPendingDeleteRequest(clinicId);
+          render();
+        } else if (state.session?.role === 'secretary') {
+          render();
+        }
+      };
+
+      state.activeDeleteReqListenerRef = ref;
+      state.activeDeleteReqListenerCb = cb;
+      ref.on('value', cb, (err) => {
+        console.error('RTDB deleteRequests listener error:', err);
+      });
+    }
+
+    function renderDoctorDeleteRequestsBanner(clinic) {
+      if (state.session?.role !== 'doctor' || !clinic) return '';
+      const pendingReqs = getPendingDeleteRequests(clinic.id);
+      if (pendingReqs.length === 0) return '';
+
+      return `
+        <div class="mb-5 space-y-3">
+          <div class="bg-rose-50 border-2 border-rose-300 rounded-2xl p-4 shadow-sm space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2.5 text-rose-950">
+                <div class="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 animate-pulse">
+                  <i class="fa-solid fa-user-xmark"></i>
+                </div>
+                <div>
+                  <div class="font-extrabold text-xs sm:text-sm">طلبات حذف مرضى بانتظار موافقة الطبيب (${pendingReqs.length})</div>
+                  <div class="text-[11px] text-rose-700 font-semibold">مرسلة من واجهة السكرتير — لن يُحذف أي مريض إلا بموافقتك</div>
+                </div>
+              </div>
+            </div>
+            <div class="space-y-2.5">
+              ${pendingReqs.map(req => {
+                const info = getDeleteRequestLiveSnapshot(req);
+                return `
+                  <div class="bg-white border border-rose-200 rounded-xl p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div class="space-y-1 min-w-0">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="font-extrabold text-slate-900 text-sm">${escapeHTML(info.patientName)}</span>
+                        <span class="text-xs font-en text-slate-500 bg-slate-100 px-2 py-0.5 rounded-lg" dir="ltr">📞 ${escapeHTML(info.patientPhone)}</span>
+                      </div>
+                      <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                        <span class="text-slate-600">المدفوع: <strong class="text-emerald-700">${formatIQD(info.paid)}</strong></span>
+                        <span class="text-slate-600">المتبقي: <strong class="${info.remaining > 0 ? 'text-rose-600' : 'text-slate-700'}">${formatIQD(info.remaining)}</strong></span>
+                        <span class="text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-lg font-semibold">السبب: ${escapeHTML(info.reason)}</span>
+                      </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2 shrink-0">
+                      <button type="button" onclick="approvePatientDeleteRequest('${escapeAttr(req.id)}')" class="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold rounded-xl shadow-sm transition flex items-center gap-1.5">
+                        <i class="fa-solid fa-trash-can"></i>
+                        <span>موافقة وحذف نهائي</span>
+                      </button>
+                      <button type="button" onclick="rejectPatientDeleteRequest('${escapeAttr(req.id)}')" class="px-3.5 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-bold rounded-xl transition flex items-center gap-1.5">
+                        <i class="fa-solid fa-xmark"></i>
+                        <span>رفض الطلب</span>
+                      </button>
+                      <button type="button" onclick="openDoctorDeleteRequestModal('${escapeAttr(req.id)}')" class="px-2.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-xl transition" title="عرض التفاصيل">
+                        <i class="fa-solid fa-up-right-from-square"></i>
+                      </button>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 5C. MONTHLY SUBSCRIPTION ALERT (SUPER ADMIN -> FIREBASE -> DOCTOR ONLY)
+    // =========================================================================
+    function openExternalLinkSafely(url) {
+      const a = document.createElement('a');
+      a.href = url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
+    function getUnreadSubscriptionAlert(clinic) {
+      if (!clinic || !clinic.subscriptionAlert) return null;
+      const al = clinic.subscriptionAlert;
+      if (al.status !== 'unread' || !String(al.message || '').trim()) return null;
+      return al;
+    }
+
+    function checkAndShowSubscriptionAlert(clinicId) {
+      // Strictly Doctor-only — NEVER shown to Secretary
+      if (state.session?.role !== 'doctor' || state.session?.clinicId !== clinicId) return;
+      const clinic = state.clinicsMap[clinicId];
+      if (!clinic || isClinicLocked(clinic)) return;
+
+      const al = getUnreadSubscriptionAlert(clinic);
+      if (!al) {
+        if (state.activeSubAlertModalId) {
+          state.activeSubAlertModalId = null;
+          closeModal();
+        }
+        return;
+      }
+
+      const alertKey = al.id || String(al.sentAt || 'default');
+      if (!state.seenSubAlertIds[alertKey]) {
+        state.seenSubAlertIds[alertKey] = true;
+        playNotificationChime();
+        showToast('🔔 تنبيه هام من الإدارة العليا بخصوص الاشتراك الشهري', 'warning');
+        if (!state.activeDeleteReqModalId) {
+          openDoctorSubscriptionAlertModal(clinic);
+        }
+      }
+    }
+
+    function openDoctorSubscriptionAlertModal(clinicOrId) {
+      if (state.session?.role !== 'doctor') return;
+      const clinic = typeof clinicOrId === 'string' ? state.clinicsMap[clinicOrId] : clinicOrId;
+      if (!clinic || state.session?.clinicId !== clinic.id) return;
+      const al = getUnreadSubscriptionAlert(clinic);
+      if (!al) return;
+
+      state.activeSubAlertModalId = al.id || String(al.sentAt || 'active');
+      const sentTime = al.sentAt
+        ? new Date(al.sentAt).toLocaleString('ar-IQ', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+        : '';
+      const waText = `مرحباً إدارة مِينا OS، أنا ${clinic.doctor || 'الطبيب'} من عيادة (${clinic.name || ''})، أرغب بالتواصل لتجديد الاشتراك الشهري.`;
+
+      openModal(`
+        <div class="p-6 space-y-4">
+          <div class="flex items-start justify-between gap-3 border-b border-orange-100 pb-3.5">
+            <div class="flex items-center gap-3">
+              <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-orange-500 to-amber-500 text-white flex items-center justify-center text-lg shadow-sm shrink-0 animate-pulse">
+                <i class="fa-solid fa-bell"></i>
+              </div>
+              <div>
+                <h3 class="font-extrabold text-orange-950 text-base">تنبيه هام من الإدارة العليا</h3>
+                <p class="text-[11px] text-orange-700 font-semibold mt-0.5">إشعار الاشتراك الشهري ${sentTime ? `• ${escapeHTML(sentTime)}` : ''}</p>
+              </div>
+            </div>
+            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 px-1.5 text-sm">✕</button>
+          </div>
+
+          <div class="bg-gradient-to-br from-amber-50 to-orange-50 border-2 border-orange-200 rounded-2xl p-4 text-sm font-bold text-slate-900 leading-relaxed whitespace-pre-line">
+            ${escapeHTML(al.message)}
+          </div>
+
+          <div class="bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+            <span>العيادة: <strong class="text-slate-900">${escapeHTML(clinic.name)}</strong></span>
+            <span>رقم الدعم الرسمي: <strong class="font-en text-teal-700" dir="ltr">07738487266</strong></span>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+            <a href="https://wa.me/${SUPPORT_PHONE}?text=${encodeURIComponent(waText)}" target="_blank" rel="noopener noreferrer" class="py-3 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-xl text-xs sm:text-sm shadow-md transition flex items-center justify-center gap-2">
+              <i class="fa-brands fa-whatsapp text-base"></i>
+              <span>التواصل للتجديد عبر واتساب</span>
+            </a>
+            <button type="button" onclick="markSubscriptionAlertRead('${escapeAttr(clinic.id)}')" class="py-3 px-4 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs sm:text-sm transition flex items-center justify-center gap-1.5">
+              <i class="fa-solid fa-check-double"></i>
+              <span>تمت القراءة / إغلاق</span>
+            </button>
+          </div>
+        </div>
+      `);
+    }
+
+    async function markSubscriptionAlertRead(clinicId) {
+      if (state.session?.role !== 'doctor' || state.session?.clinicId !== clinicId) {
+        showToast('هذا الإجراء متاح للطبيب فقط', 'error');
+        return;
+      }
+      try {
+        const clinic = state.clinicsMap[clinicId];
+        if (!clinic || !clinic.subscriptionAlert) {
+          state.activeSubAlertModalId = null;
+          closeModal();
+          return;
+        }
+        const readAt = Date.now();
+        clinic.subscriptionAlert = {
+          ...clinic.subscriptionAlert,
+          status: 'read',
+          readAt
+        };
+        saveLocalCache();
+
+        if (rtdb) {
+          try {
+            await rtdb.ref(`${DB_ROOT}/clinics/${clinicId}/subscriptionAlert`).update({
+              status: 'read',
+              readAt
+            });
+          } catch (err) {
+            console.error('RTDB subscriptionAlert mark read error:', err);
+          }
+        }
+
+        state.activeSubAlertModalId = null;
+        closeModal();
+        showToast('تم تأكيد الاطلاع على تنبيه الاشتراك ✓', 'success');
+        render();
+      } catch (err) {
+        console.error('markSubscriptionAlertRead error:', err);
+        showToast('تعذر تحديث حالة التنبيه', 'error');
+      }
+    }
+
+    function renderDoctorSubscriptionAlertBanner(clinic) {
+      // Strictly Doctor-only — NEVER visible to Secretary
+      if (state.session?.role !== 'doctor' || !clinic) return '';
+      const al = getUnreadSubscriptionAlert(clinic);
+      if (!al) return '';
+
+      const sentTime = al.sentAt
+        ? new Date(al.sentAt).toLocaleString('ar-IQ', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+        : '';
+      const waText = `مرحباً إدارة مِينا OS، أنا ${clinic.doctor || 'الطبيب'} من عيادة (${clinic.name || ''})، أرغب بالتواصل لتجديد الاشتراك الشهري.`;
+
+      return `
+        <div class="mb-5">
+          <div class="bg-gradient-to-l from-amber-50 via-orange-50 to-amber-50 border-2 border-orange-400 rounded-2xl p-4 sm:p-5 shadow-md space-y-3">
+            <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div class="flex items-start gap-3 min-w-0">
+                <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-orange-500 to-amber-500 text-white flex items-center justify-center text-base shadow-sm shrink-0 animate-pulse">
+                  <i class="fa-solid fa-bell"></i>
+                </div>
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-extrabold text-orange-950 text-xs sm:text-sm">🔔 تنبيه اشتراك من الإدارة العليا</span>
+                    ${sentTime ? `<span class="text-[10px] font-bold bg-orange-100 text-orange-800 px-2 py-0.5 rounded-full">${escapeHTML(sentTime)}</span>` : ''}
+                  </div>
+                  <p class="text-xs sm:text-sm font-bold text-slate-900 mt-1.5 leading-relaxed whitespace-pre-line">${escapeHTML(al.message)}</p>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <a href="https://wa.me/${SUPPORT_PHONE}?text=${encodeURIComponent(waText)}" target="_blank" rel="noopener noreferrer" class="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold rounded-xl shadow-sm transition flex items-center gap-1.5">
+                  <i class="fa-brands fa-whatsapp text-sm"></i>
+                  <span>التواصل للتجديد عبر واتساب</span>
+                </a>
+                <button type="button" onclick="markSubscriptionAlertRead('${escapeAttr(clinic.id)}')" class="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5">
+                  <i class="fa-solid fa-check-double"></i>
+                  <span>تمت القراءة / إغلاق</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
     function detachClinicListeners() {
       try {
         if (state.activeListenerRef && state.activeListenerCb) {
@@ -850,6 +1656,15 @@
       state.activePrintListenerRef = null;
       state.activePrintListenerCb = null;
       state.activePrintListenerId = null;
+
+      try {
+        if (state.activeDeleteReqListenerRef && state.activeDeleteReqListenerCb) {
+          state.activeDeleteReqListenerRef.off('value', state.activeDeleteReqListenerCb);
+        }
+      } catch (_) {}
+      state.activeDeleteReqListenerRef = null;
+      state.activeDeleteReqListenerCb = null;
+      state.activeDeleteReqListenerId = null;
     }
 
     function detachAllListeners() {
@@ -949,14 +1764,22 @@
       }
       if (role !== 'doctor' && role !== 'secretary') return;
       state.activePrintModalJobId = null;
+      state.activeDeleteReqModalId = null;
+      state.activeSubAlertModalId = null;
       state.lastWaitingCount = -1;
       closeModal();
       saveSession({ role, clinicId });
       attachClinicDataListener(clinicId);
       attachPrintQueueListener(clinicId);
+      attachDeleteRequestsListener(clinicId);
       render();
       if (role === 'secretary') {
         setTimeout(() => checkAndShowPendingPrintJob(clinicId), 80);
+      } else if (role === 'doctor') {
+        setTimeout(() => {
+          checkAndShowPendingDeleteRequest(clinicId);
+          checkAndShowSubscriptionAlert(clinicId);
+        }, 80);
       }
     }
 
@@ -1057,6 +1880,10 @@
             }
             attachClinicDataListener(state.session.clinicId);
             attachPrintQueueListener(state.session.clinicId);
+            attachDeleteRequestsListener(state.session.clinicId);
+            if (state.session.role === 'doctor') {
+              checkAndShowSubscriptionAlert(state.session.clinicId);
+            }
           }
         } catch (err) {
           console.error('RTDB clinics callback error:', err);
@@ -1127,6 +1954,8 @@
       root.classList.remove('flex');
       root.innerHTML = '';
       state.activePrintModalJobId = null;
+      state.activeDeleteReqModalId = null;
+      state.activeSubAlertModalId = null;
     }
 
     document.getElementById('modal-root').addEventListener('click', (e) => {
@@ -1525,6 +2354,7 @@
         bodyHTML = `
           <div style="border-top:1px dashed #000; border-bottom:1px dashed #000; padding:8px 0; line-height:1.8; font-size:12px;">
             <div style="display:flex; justify-content:space-between;"><span>نوع العمل / القسط:</span><strong>${escapeHTML(job.workType || '-')}</strong></div>
+            ${job.nextDueDate ? `<div style="display:flex; justify-content:space-between;"><span>تاريخ الاستحقاق القادم:</span><strong>${escapeHTML(job.nextDueDate)}</strong></div>` : ''}
             ${job.paymentNote ? `<div style="font-size:11px; margin-top:4px; border-top:1px dotted #94A3B8; padding-top:4px;"><strong>ملاحظة:</strong> ${escapeHTML(job.paymentNote)}</div>` : ''}
           </div>
           <div style="border-bottom:1px dashed #000; padding:8px 0; line-height:1.8; font-size:12px;">
@@ -1543,6 +2373,7 @@
           <div style="border-top:1px dashed #000; border-bottom:1px dashed #000; padding:8px 0; line-height:1.8; font-size:12px;">
             <div style="display:flex; justify-content:space-between;"><span>السن / نوع الحشوة:</span><strong>${escapeHTML(job.toothOrType || '-')}</strong></div>
             ${job.sessionDate ? `<div style="display:flex; justify-content:space-between;"><span>تاريخ الجلسة:</span><strong>${escapeHTML(job.sessionDate)}</strong></div>` : ''}
+            ${job.nextSessionDate ? `<div style="display:flex; justify-content:space-between;"><span>موعد الجلسة القادمة:</span><strong>${escapeHTML(job.nextSessionDate)}</strong></div>` : ''}
             ${job.sessionNote ? `<div style="font-size:11px; margin-top:4px; border-top:1px dotted #94A3B8; padding-top:4px;"><strong>ملاحظة الطبيب:</strong> ${escapeHTML(job.sessionNote)}</div>` : ''}
           </div>
           <div style="border-bottom:1px dashed #000; padding:8px 0; line-height:1.8; font-size:12px;">
@@ -1885,15 +2716,26 @@
             detachClinicListeners();
             state.clinicDataMap = {};
             state.printQueueMap = {};
+            state.deleteRequestsMap = {};
             state.seenPrintJobIds = {};
             state.printingJobIds.clear();
+            state.seenDeleteReqIds = {};
+            state.processingDeleteReqIds.clear();
+            state.activeDeleteReqModalId = null;
+            state.seenSubAlertIds = {};
+            state.activeSubAlertModalId = null;
             state.rxDraft = [];
             state.selectedPatientId = null;
             saveSession({ role: 'doctor', clinicId: c.id });
             attachClinicDataListener(c.id);
             attachPrintQueueListener(c.id);
+            attachDeleteRequestsListener(c.id);
             showToast(`أهلاً بك ${c.doctor}`, 'success');
             render();
+            setTimeout(() => {
+              checkAndShowPendingDeleteRequest(c.id);
+              checkAndShowSubscriptionAlert(c.id);
+            }, 120);
             return;
           }
         }
@@ -1903,13 +2745,20 @@
             detachClinicListeners();
             state.clinicDataMap = {};
             state.printQueueMap = {};
+            state.deleteRequestsMap = {};
             state.seenPrintJobIds = {};
             state.printingJobIds.clear();
+            state.seenDeleteReqIds = {};
+            state.processingDeleteReqIds.clear();
+            state.activeDeleteReqModalId = null;
+            state.seenSubAlertIds = {};
+            state.activeSubAlertModalId = null;
             state.rxDraft = [];
             state.selectedPatientId = null;
             saveSession({ role: 'secretary', clinicId: c.id });
             attachClinicDataListener(c.id);
             attachPrintQueueListener(c.id);
+            attachDeleteRequestsListener(c.id);
             showToast(`تم تسجيل الدخول لواجهة السكرتير — ${c.name}`, 'success');
             render();
             setTimeout(() => checkAndShowPendingPrintJob(c.id), 120);
@@ -1977,12 +2826,14 @@
 
         state.clinicDataMap = { [cid]: newData };
         state.printQueueMap = {};
+        state.deleteRequestsMap = {};
         await syncClinicMeta(newMeta, true);
         await syncClinicData(cid, true);
 
         saveSession({ role: 'doctor', clinicId: cid });
         attachClinicDataListener(cid);
         attachPrintQueueListener(cid);
+        attachDeleteRequestsListener(cid);
         render();
 
         openModal(`
@@ -2014,9 +2865,15 @@
       detachClinicListeners();
       state.clinicDataMap = {};
       state.printQueueMap = {};
+      state.deleteRequestsMap = {};
       state.seenPrintJobIds = {};
       state.printingJobIds.clear();
       state.activePrintModalJobId = null;
+      state.seenDeleteReqIds = {};
+      state.processingDeleteReqIds.clear();
+      state.activeDeleteReqModalId = null;
+      state.seenSubAlertIds = {};
+      state.activeSubAlertModalId = null;
       state.rxDraft = [];
       state.selectedPatientId = null;
       state.patientSubTab = 'chart';
@@ -2407,11 +3264,15 @@
                     ${todayQueue.map(a => {
                       const docObj = secDocById.get(a.doctorId);
                       const st = QUEUE_STATUSES[a.status] || QUEUE_STATUSES.waiting;
+                      const delPending = hasPendingDeleteRequest(clinic.id, a.patientId);
                       return `
                         <div class="p-4 space-y-3">
                           <div class="flex items-start justify-between gap-2">
                             <div class="min-w-0">
-                              <div class="font-bold text-slate-900 text-sm truncate">${escapeHTML(a.patientName)}</div>
+                              <div class="flex flex-wrap items-center gap-1.5">
+                                <div class="font-bold text-slate-900 text-sm truncate">${escapeHTML(a.patientName)}</div>
+                                ${delPending ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200">⏳ طلب حذف بانتظار الطبيب</span>` : ''}
+                              </div>
                               <div class="text-xs text-slate-500 mt-0.5">⏰ ${escapeHTML(a.time)} • 👨‍⚕️ ${escapeHTML(docObj ? docObj.name : clinic.doctor)}</div>
                             </div>
                             <span class="shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-bold border ${st.cls}">
@@ -2424,7 +3285,7 @@
                               ${a.consultationPaid ? '✓ مدفوعة كاش' : '⏳ آجل (اضغط للتسديد)'}
                             </button>
                           </div>
-                          <div class="grid grid-cols-3 gap-2">
+                          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
                             <button onclick="sendWhatsAppReminderByApt('${escapeAttr(a.id)}')" class="py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold rounded-xl flex items-center justify-center gap-1">
                               <i class="fa-brands fa-whatsapp"></i> تذكير
                             </button>
@@ -2433,6 +3294,9 @@
                             </button>
                             <button onclick="printThermalPatientReceipt('${escapeAttr(a.patientId)}')" class="py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1">
                               <i class="fa-solid fa-print"></i> وصل
+                            </button>
+                            <button onclick="openRequestPatientDeleteModal('${escapeAttr(a.patientId)}')" class="py-2 ${delPending ? 'bg-rose-100 text-rose-700 border border-rose-200' : 'bg-rose-600 hover:bg-rose-700 text-white'} text-xs font-bold rounded-xl flex items-center justify-center gap-1 transition">
+                              <i class="fa-solid ${delPending ? 'fa-hourglass-half' : 'fa-trash-can'}"></i> ${delPending ? 'بانتظار الطبيب' : 'طلب حذف'}
                             </button>
                           </div>
                         </div>
@@ -2449,6 +3313,7 @@
     }
 
     function renderReceptionPatientsView(cData) {
+      const clinic = getActiveClinicMeta();
       const q = state.patientSearch.trim().toLowerCase();
       const list = q
         ? cData.patients.filter(p => (p.name || '').toLowerCase().includes(q) || (p.phone || '').includes(q))
@@ -2465,15 +3330,22 @@
           <div class="grid gap-3">
             ${visible.length === 0 ? `<div class="bg-white p-8 rounded-2xl border border-slate-200 text-center text-slate-400 text-sm">${q ? 'لا توجد نتائج مطابقة للبحث.' : 'لا يوجد مرضى مسجلون بعد.'}</div>` : visible.map(p => {
               const rem = Math.max(0, sanitizeNumber(p.totalCost) - sanitizeNumber(p.paid));
+              const delPending = clinic ? hasPendingDeleteRequest(clinic.id, p.id) : false;
               return `
                 <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
-                    <div class="font-bold text-slate-900">${escapeHTML(p.name)}</div>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <div class="font-bold text-slate-900">${escapeHTML(p.name)}</div>
+                      ${delPending ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200">⏳ طلب حذف بانتظار الطبيب</span>` : ''}
+                    </div>
                     <div class="text-xs text-slate-500">📞 ${escapeHTML(p.phone)} • المتبقي: <strong class="${rem > 0 ? 'text-rose-600' : 'text-emerald-600'}">${formatIQD(rem)}</strong></div>
                   </div>
-                  <div class="flex gap-2">
-                    <button onclick="openAddPaymentModal('${escapeAttr(p.id)}')" class="px-3 py-1.5 bg-teal-600 text-white text-xs font-bold rounded-xl">💵 استلام دفعة</button>
-                    <button onclick="printThermalPatientReceipt('${escapeAttr(p.id)}')" class="px-3 py-1.5 bg-slate-900 text-white text-xs font-bold rounded-xl">🖨️ وصل</button>
+                  <div class="flex flex-wrap gap-2">
+                    <button onclick="openAddPaymentModal('${escapeAttr(p.id)}')" class="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold rounded-xl transition">💵 استلام دفعة</button>
+                    <button onclick="printThermalPatientReceipt('${escapeAttr(p.id)}')" class="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition">🖨️ وصل</button>
+                    <button onclick="openRequestPatientDeleteModal('${escapeAttr(p.id)}')" class="px-3 py-1.5 ${delPending ? 'bg-rose-100 text-rose-700 border border-rose-200' : 'bg-rose-600 hover:bg-rose-700 text-white'} text-xs font-bold rounded-xl flex items-center gap-1 transition">
+                      <i class="fa-solid ${delPending ? 'fa-hourglass-half' : 'fa-trash-can'}"></i> ${delPending ? 'بانتظار الطبيب' : 'طلب حذف'}
+                    </button>
                   </div>
                 </div>
               `;
@@ -2506,8 +3378,10 @@
         return Math.max(0, sanitizeNumber(pl.totalAgreed) - paid) > 0;
       }).length;
       const activeFillingsCount = (cData.fillingCases || []).filter(fc => {
-        const paid = (fc.sessions || []).reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
-        return Math.max(0, sanitizeNumber(fc.totalCost) - paid) > 0;
+        const sessions = fc.sessions || [];
+        const paid = sessions.reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
+        const totalSessions = Math.max(1, Math.round(sanitizeNumber(fc.totalSessions, Math.max(1, sessions.length || 1))));
+        return Math.max(0, sanitizeNumber(fc.totalCost) - paid) > 0 || sessions.length < totalSessions;
       }).length;
 
       const navItems = [
@@ -2589,6 +3463,8 @@
             </header>
 
             <main class="flex-1 p-3 sm:p-6 max-w-7xl w-full mx-auto fade-in">
+              ${renderDoctorSubscriptionAlertBanner(clinic)}
+              ${renderDoctorDeleteRequestsBanner(clinic)}
               ${content}
             </main>
           </div>
@@ -2886,17 +3762,81 @@
             const totalAgreed = sanitizeNumber(pl.totalAgreed);
             const rem = Math.max(0, totalAgreed - paidTotal);
             const pct = totalAgreed > 0 ? Math.min(100, Math.round((paidTotal / totalAgreed) * 100)) : 0;
+
+            const durationMonths = Math.max(1, Math.round(sanitizeNumber(pl.durationMonths, 6)));
+            const monthlyAmount = sanitizeNumber(pl.monthlyAmount, rem > 0 ? Math.round(rem / durationMonths) : Math.round(totalAgreed / durationMonths));
+            const nextDueDate = rem > 0 ? (pl.nextDueDate || addMonthsISO(pl.createdAt || todayISO(), 1)) : '';
+            const daysUntilDue = nextDueDate ? daysRemaining(nextDueDate) : null;
+
+            let dueBoxCls = 'bg-indigo-50/70 border-indigo-200 text-indigo-950';
+            let cardBorderCls = 'border-slate-200';
+            let dueBadgeHTML = '';
+
+            if (rem === 0) {
+              dueBoxCls = 'bg-emerald-50 border-emerald-200 text-emerald-900';
+              dueBadgeHTML = `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-600 text-white">✅ مسدّد بالكامل</span>`;
+            } else if (daysUntilDue !== null && daysUntilDue < 0) {
+              dueBoxCls = 'bg-rose-50 border-rose-300 text-rose-950';
+              cardBorderCls = 'border-rose-300 ring-1 ring-rose-200';
+              dueBadgeHTML = `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-600 text-white animate-pulse">⚠️ قسط متأخر (${Math.abs(daysUntilDue)} يوم)</span>`;
+            } else if (daysUntilDue === 0) {
+              dueBoxCls = 'bg-rose-50 border-rose-300 text-rose-950';
+              cardBorderCls = 'border-rose-300 ring-1 ring-rose-200';
+              dueBadgeHTML = `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-600 text-white animate-pulse">🔔 يستحق اليوم</span>`;
+            } else if (daysUntilDue === 1) {
+              dueBoxCls = 'bg-amber-50 border-amber-300 text-amber-950';
+              cardBorderCls = 'border-amber-300 ring-1 ring-amber-200';
+              dueBadgeHTML = `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500 text-white animate-pulse">⏰ يستحق غداً (24 ساعة)</span>`;
+            } else if (daysUntilDue === 2) {
+              dueBoxCls = 'bg-amber-50 border-amber-300 text-amber-950';
+              cardBorderCls = 'border-amber-300 ring-1 ring-amber-200';
+              dueBadgeHTML = `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500 text-white">⏳ يستحق خلال يومين (48 ساعة)</span>`;
+            } else if (daysUntilDue !== null) {
+              dueBadgeHTML = `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-100 text-indigo-800">بعد ${daysUntilDue} يوم</span>`;
+            }
+
             return `
-              <div class="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3.5">
+              <div class="bg-white p-4 sm:p-5 rounded-2xl border ${cardBorderCls} shadow-sm space-y-3.5">
                 <div class="flex items-start justify-between gap-2">
                   <div>
                     <div class="flex items-center gap-2 flex-wrap">
                       <h4 class="font-bold text-slate-900 text-sm sm:text-base">${escapeHTML(pl.patientName)}</h4>
                       <span class="px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-100">${escapeHTML(pl.workType)}</span>
                     </div>
-                    <div class="text-[11px] text-slate-500 mt-1">تاريخ الاتفاق: <span class="font-num">${escapeHTML(pl.createdAt || '')}</span>${pl.note ? ` • ${escapeHTML(pl.note)}` : ''}</div>
+                    <div class="text-[11px] text-slate-500 mt-1">
+                      تاريخ الاتفاق: <span class="font-num">${escapeHTML(pl.createdAt || '')}</span> •
+                      المدة: <strong class="font-num">${durationMonths}</strong> شهر${pl.note ? ` • ${escapeHTML(pl.note)}` : ''}
+                    </div>
                   </div>
                   <button onclick="deleteInstallmentPlan('${escapeAttr(pl.id)}')" title="حذف خطة القسط" class="text-slate-400 hover:text-rose-600 px-1.5 py-0.5 text-xs">✕</button>
+                </div>
+
+                <div class="p-3 rounded-xl border ${dueBoxCls} space-y-2">
+                  <div class="flex items-center justify-between gap-2 flex-wrap">
+                    <span class="text-xs font-bold flex items-center gap-1.5">
+                      <i class="fa-solid fa-bell"></i>
+                      <span>${rem > 0 ? 'جدول الاستحقاق الشهري' : 'حالة خطة الأقساط'}</span>
+                    </span>
+                    ${dueBadgeHTML}
+                  </div>
+                  ${rem === 0 ? `
+                    <div class="text-xs font-semibold">تم تسديد كامل مبلغ خطة القسط بنجاح (المتبقي 0 د.ع).</div>
+                  ` : `
+                    <div class="grid grid-cols-3 gap-2 text-center text-[11px] sm:text-xs pt-1 border-t border-black/5">
+                      <div>
+                        <span class="opacity-75 block">مدة القسط</span>
+                        <strong class="font-num">${durationMonths} شهر</strong>
+                      </div>
+                      <div>
+                        <span class="opacity-75 block">القسط الشهري</span>
+                        <strong>${formatIQD(monthlyAmount)}</strong>
+                      </div>
+                      <div>
+                        <span class="opacity-75 block">الاستحقاق القادم</span>
+                        <strong class="font-num">${escapeHTML(nextDueDate)}</strong>
+                      </div>
+                    </div>
+                  `}
                 </div>
 
                 <div class="grid grid-cols-3 gap-2 bg-slate-50 p-3 rounded-xl text-center text-xs">
@@ -2929,12 +3869,16 @@
                   `}
                 </div>
 
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-100">
-                  <button onclick="openAddInstallmentPaymentModal('${escapeAttr(pl.id)}')" class="py-2.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-100">
+                  <button onclick="openAddInstallmentPaymentModal('${escapeAttr(pl.id)}')" class="py-2.5 px-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
                     <i class="fa-solid fa-plus-circle"></i>
                     <span>إضافة دفعة قسط</span>
                   </button>
-                  <button onclick="sendInstallmentToPrintQueue('${escapeAttr(pl.id)}')" class="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+                  <button onclick="sendInstallmentWhatsAppReminder('${escapeAttr(pl.id)}')" class="py-2.5 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+                    <i class="fa-brands fa-whatsapp"></i>
+                    <span>تذكير واتساب بالقسط</span>
+                  </button>
+                  <button onclick="sendInstallmentToPrintQueue('${escapeAttr(pl.id)}')" class="py-2.5 px-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
                     <i class="fa-solid fa-print text-teal-400"></i>
                     <span>إرسال وصل للسكرتير</span>
                   </button>
@@ -2958,20 +3902,82 @@
 
       let totalAgreedAll = 0;
       let totalPaidAll = 0;
+      const dueAlertPlans = [];
       plans.forEach(pl => {
-        totalAgreedAll += sanitizeNumber(pl.totalAgreed);
-        totalPaidAll += (pl.payments || []).reduce((s, x) => s + sanitizeNumber(x.amount), 0);
+        const agreed = sanitizeNumber(pl.totalAgreed);
+        const paid = (pl.payments || []).reduce((s, x) => s + sanitizeNumber(x.amount), 0);
+        const rem = Math.max(0, agreed - paid);
+        totalAgreedAll += agreed;
+        totalPaidAll += paid;
+        if (rem > 0) {
+          const nextDue = pl.nextDueDate || addMonthsISO(pl.createdAt || todayISO(), 1);
+          const dLeft = daysRemaining(nextDue);
+          if (dLeft <= 2) {
+            const durationMonths = Math.max(1, Math.round(sanitizeNumber(pl.durationMonths, 6)));
+            const monthlyAmount = sanitizeNumber(pl.monthlyAmount, Math.round(rem / durationMonths));
+            dueAlertPlans.push({ pl, nextDue, dLeft, rem, monthlyAmount });
+          }
+        }
       });
+      dueAlertPlans.sort((a, b) => a.dLeft - b.dLeft);
       const totalRemAll = Math.max(0, totalAgreedAll - totalPaidAll);
 
       return `
         <div class="space-y-5">
           <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">عدد خطط الأقساط</div><div class="text-2xl font-extrabold font-num mt-1">${plans.length}</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200">
+              <div class="text-xs text-slate-500 font-bold">عدد خطط الأقساط</div>
+              <div class="flex items-center gap-2 mt-1 flex-wrap">
+                <div class="text-2xl font-extrabold font-num">${plans.length}</div>
+                ${dueAlertPlans.length > 0 ? `<span class="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-rose-100 text-rose-800">🔔 ${dueAlertPlans.length} مستحق/متأخر</span>` : ''}
+              </div>
+            </div>
             <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي المتفق عليه</div><div class="text-lg font-extrabold mt-1">${formatIQD(totalAgreedAll)}</div></div>
             <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي الواصل</div><div class="text-lg font-extrabold text-emerald-600 mt-1">${formatIQD(totalPaidAll)}</div></div>
             <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي المتبقي</div><div class="text-lg font-extrabold text-rose-600 mt-1">${formatIQD(totalRemAll)}</div></div>
           </div>
+
+          ${dueAlertPlans.length > 0 ? `
+            <div class="bg-amber-50/90 border border-amber-300 rounded-2xl p-4 space-y-3 shadow-sm">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="flex items-center gap-2 text-amber-950 font-bold text-xs sm:text-sm">
+                  <span class="w-8 h-8 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0"><i class="fa-solid fa-bell"></i></span>
+                  <span>تنبيهات الأقساط (مستحقة خلال 48 ساعة أو متأخرة — ${dueAlertPlans.length})</span>
+                </div>
+              </div>
+              <div class="divide-y divide-amber-200/70 bg-white rounded-xl border border-amber-200 overflow-hidden">
+                ${dueAlertPlans.map(({ pl, nextDue, dLeft, monthlyAmount }) => {
+                  const statusLabel = dLeft < 0
+                    ? `⚠️ متأخر (${Math.abs(dLeft)} يوم)`
+                    : dLeft === 0
+                    ? '🔔 مستحق اليوم'
+                    : dLeft === 1
+                    ? '⏰ غداً (24 ساعة)'
+                    : '⏳ خلال يومين (48 ساعة)';
+                  const badgeTone = dLeft <= 0 ? 'bg-rose-600 text-white' : 'bg-amber-500 text-white';
+                  return `
+                    <div class="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+                      <div class="space-y-0.5">
+                        <div class="flex items-center gap-2 flex-wrap">
+                          <strong class="text-slate-900 text-sm">${escapeHTML(pl.patientName)}</strong>
+                          <span class="px-2 py-0.5 rounded-md text-[10px] font-bold ${badgeTone}">${statusLabel}</span>
+                          <span class="text-indigo-700 font-semibold">${escapeHTML(pl.workType)}</span>
+                        </div>
+                        <div class="text-slate-600">تاريخ الاستحقاق: <strong class="font-num">${escapeHTML(nextDue)}</strong> • مبلغ القسط: <strong>${formatIQD(monthlyAmount)}</strong></div>
+                      </div>
+                      <div class="flex items-center gap-1.5 shrink-0">
+                        <button onclick="sendInstallmentWhatsAppReminder('${escapeAttr(pl.id)}')" class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg transition flex items-center gap-1">
+                          <i class="fa-brands fa-whatsapp"></i>
+                          <span>تذكير واتساب بالقسط</span>
+                        </button>
+                        <button onclick="openAddInstallmentPaymentModal('${escapeAttr(pl.id)}')" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg transition">تسديد</button>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          ` : ''}
 
           <div class="bg-white p-4 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
             <input id="inst-search-input" type="text" value="${escapeHTML(state.installmentsSearch)}" oninput="handleSearchInput('installmentsSearch', this.value, 'inst-search-input')" placeholder="🔍 بحث باسم المريض أو نوع القسط (تقويم، زراعة، تغليف...)" class="flex-1 min-w-[220px] px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm outline-none focus:border-indigo-500" />
@@ -2998,17 +4004,76 @@
             const totalCost = sanitizeNumber(fc.totalCost);
             const rem = Math.max(0, totalCost - paidTotal);
             const pct = totalCost > 0 ? Math.min(100, Math.round((paidTotal / totalCost) * 100)) : 0;
+
+            const totalSessions = Math.max(1, Math.round(sanitizeNumber(fc.totalSessions, Math.max(1, sessions.length || 1))));
+            const completedSessions = sessions.length;
+            const remainingSessions = Math.max(0, totalSessions - completedSessions);
+            const sessionAmount = sanitizeNumber(fc.sessionAmount, totalSessions > 0 ? Math.round(totalCost / totalSessions) : 0);
+            const intervalDays = Math.max(1, Math.round(sanitizeNumber(fc.intervalDays, 7)));
+            const nextDate = remainingSessions > 0 ? (fc.nextSessionDate || computeNextFillingSessionDate(fc)) : '';
+            const daysUntilNext = nextDate ? daysRemaining(nextDate) : null;
+
+            let reminderBoxCls = 'bg-sky-50/80 border-sky-200 text-sky-950';
+            let dueBadgeHTML = '';
+            if (remainingSessions === 0) {
+              reminderBoxCls = 'bg-emerald-50 border-emerald-200 text-emerald-900';
+              dueBadgeHTML = `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-600 text-white">✅ مكتملة</span>`;
+            } else if (daysUntilNext !== null && daysUntilNext < 0) {
+              reminderBoxCls = 'bg-rose-50 border-rose-300 text-rose-950';
+              dueBadgeHTML = `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-600 text-white animate-pulse">⚠️ متأخرة (${Math.abs(daysUntilNext)} يوم)</span>`;
+            } else if (daysUntilNext === 0) {
+              reminderBoxCls = 'bg-rose-50 border-rose-300 text-rose-950';
+              dueBadgeHTML = `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-600 text-white animate-pulse">🔔 مستحقة اليوم</span>`;
+            } else if (daysUntilNext === 1) {
+              reminderBoxCls = 'bg-amber-50 border-amber-300 text-amber-950';
+              dueBadgeHTML = `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500 text-white">⏰ مستحقة غداً</span>`;
+            } else if (daysUntilNext !== null) {
+              dueBadgeHTML = `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-sky-100 text-sky-800">بعد ${daysUntilNext} يوم</span>`;
+            }
+
             return `
-              <div class="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3.5">
+              <div class="bg-white p-4 sm:p-5 rounded-2xl border ${remainingSessions > 0 && daysUntilNext !== null && daysUntilNext <= 1 ? 'border-amber-300 ring-1 ring-amber-200' : 'border-slate-200'} shadow-sm space-y-3.5">
                 <div class="flex items-start justify-between gap-2">
                   <div>
                     <div class="flex items-center gap-2 flex-wrap">
                       <h4 class="font-bold text-slate-900 text-sm sm:text-base">${escapeHTML(fc.patientName)}</h4>
                       <span class="px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-sky-50 text-sky-700 border border-sky-100">${escapeHTML(fc.toothOrType)}</span>
                     </div>
-                    <div class="text-[11px] text-slate-500 mt-1">تاريخ البدء: <span class="font-num">${escapeHTML(fc.createdAt || '')}</span> • عدد الجلسات: <strong class="font-num">${sessions.length}</strong></div>
+                    <div class="text-[11px] text-slate-500 mt-1">
+                      تاريخ البدء: <span class="font-num">${escapeHTML(fc.createdAt || '')}</span> •
+                      الجلسات: <strong class="font-num">${completedSessions} / ${totalSessions}</strong> •
+                      الفاصل: <strong class="font-num">${intervalDays}</strong> أيام
+                    </div>
                   </div>
                   <button onclick="deleteFillingCase('${escapeAttr(fc.id)}')" title="حذف سجل الحشوة" class="text-slate-400 hover:text-rose-600 px-1.5 py-0.5 text-xs">✕</button>
+                </div>
+
+                <div class="p-3 rounded-xl border ${reminderBoxCls} space-y-2">
+                  <div class="flex items-center justify-between gap-2 flex-wrap">
+                    <span class="text-xs font-bold flex items-center gap-1.5">
+                      <i class="fa-solid fa-calendar-check"></i>
+                      <span>${remainingSessions > 0 ? 'تنبيه الجلسة القادمة' : 'حالة خطة الجلسات'}</span>
+                    </span>
+                    ${dueBadgeHTML}
+                  </div>
+                  ${remainingSessions === 0 ? `
+                    <div class="text-xs font-semibold">اكتملت جميع الجلسات المقررة (${completedSessions} من ${totalSessions}) بنجاح.</div>
+                  ` : `
+                    <div class="grid grid-cols-3 gap-2 text-center text-[11px] sm:text-xs pt-1 border-t border-black/5">
+                      <div>
+                        <span class="opacity-75 block">الجلسات المتبقية</span>
+                        <strong class="font-num text-sm">${remainingSessions}</strong>
+                      </div>
+                      <div>
+                        <span class="opacity-75 block">مبلغ الجلسة</span>
+                        <strong>${formatIQD(sessionAmount)}</strong>
+                      </div>
+                      <div>
+                        <span class="opacity-75 block">الجلسة القادمة</span>
+                        <strong class="font-num">${escapeHTML(nextDate)}</strong>
+                      </div>
+                    </div>
+                  `}
                 </div>
 
                 <div class="grid grid-cols-3 gap-2 bg-slate-50 p-3 rounded-xl text-center text-xs">
@@ -3038,12 +4103,16 @@
                   `}
                 </div>
 
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-100">
-                  <button onclick="openAddFillingSessionModal('${escapeAttr(fc.id)}')" class="py-2.5 px-3 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-100">
+                  <button onclick="openAddFillingSessionModal('${escapeAttr(fc.id)}')" class="py-2.5 px-2.5 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
                     <i class="fa-solid fa-plus-circle"></i>
                     <span>إضافة جلسة ودفعة</span>
                   </button>
-                  <button onclick="sendFillingToPrintQueue('${escapeAttr(fc.id)}')" class="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+                  <button onclick="sendFillingNextSessionWhatsApp('${escapeAttr(fc.id)}')" class="py-2.5 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
+                    <i class="fa-brands fa-whatsapp"></i>
+                    <span>تذكير واتساب بالجلسة القادمة</span>
+                  </button>
+                  <button onclick="sendFillingToPrintQueue('${escapeAttr(fc.id)}')" class="py-2.5 px-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5">
                     <i class="fa-solid fa-print text-teal-400"></i>
                     <span>إرسال وصل للسكرتير</span>
                   </button>
@@ -3067,16 +4136,30 @@
 
       let totalCostAll = 0;
       let totalPaidAll = 0;
+      let dueSoonCount = 0;
       cases.forEach(fc => {
+        const sessions = fc.sessions || [];
         totalCostAll += sanitizeNumber(fc.totalCost);
-        totalPaidAll += (fc.sessions || []).reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
+        totalPaidAll += sessions.reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
+        const totalSessions = Math.max(1, Math.round(sanitizeNumber(fc.totalSessions, Math.max(1, sessions.length || 1))));
+        if (sessions.length < totalSessions) {
+          const nextDate = fc.nextSessionDate || computeNextFillingSessionDate(fc);
+          const dLeft = nextDate ? daysRemaining(nextDate) : null;
+          if (dLeft !== null && dLeft <= 1) dueSoonCount++;
+        }
       });
       const totalRemAll = Math.max(0, totalCostAll - totalPaidAll);
 
       return `
         <div class="space-y-5">
           <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">عدد حالات الحشوات</div><div class="text-2xl font-extrabold font-num mt-1">${cases.length}</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200">
+              <div class="text-xs text-slate-500 font-bold">عدد حالات الحشوات</div>
+              <div class="flex items-center gap-2 mt-1">
+                <div class="text-2xl font-extrabold font-num">${cases.length}</div>
+                ${dueSoonCount > 0 ? `<span class="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-amber-100 text-amber-800">🔔 ${dueSoonCount} مستحقة اليوم/غداً</span>` : ''}
+              </div>
+            </div>
             <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي كلفة الحشوات</div><div class="text-lg font-extrabold mt-1">${formatIQD(totalCostAll)}</div></div>
             <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي الواصل</div><div class="text-lg font-extrabold text-emerald-600 mt-1">${formatIQD(totalPaidAll)}</div></div>
             <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500 font-bold">إجمالي المتبقي</div><div class="text-lg font-extrabold text-rose-600 mt-1">${formatIQD(totalRemAll)}</div></div>
@@ -3481,6 +4564,26 @@
     // =========================================================================
     // INSTALLMENTS (الأقساط) & FILLINGS (الحشوات) MANAGEMENT + PRINT QUEUE
     // =========================================================================
+    function recalcInstallmentMonthlyAmount(force = false) {
+      const totalEl = document.getElementById('inst-total');
+      const initEl = document.getElementById('inst-initial-paid');
+      const monthsEl = document.getElementById('inst-months');
+      const monthlyEl = document.getElementById('inst-monthly-amount');
+      if (!totalEl || !monthsEl || !monthlyEl) return;
+      if (!force && monthlyEl.dataset.manualEdit === 'true') return;
+      const total = sanitizeNumber(totalEl.value);
+      const initial = sanitizeNumber(initEl?.value, 0);
+      const months = Math.max(1, Math.round(sanitizeNumber(monthsEl.value, 6)));
+      const remAfterInit = Math.max(0, total - initial);
+      if (remAfterInit > 0 && months > 0) {
+        monthlyEl.value = Math.round(remAfterInit / months);
+      } else if (total > 0 && remAfterInit === 0) {
+        monthlyEl.value = 0;
+      } else {
+        monthlyEl.value = '';
+      }
+    }
+
     function openAddInstallmentPlanModal(preselectedPatientId = '') {
       const cData = getActiveClinicData();
       if (cData.patients.length === 0) {
@@ -3488,6 +4591,7 @@
         return;
       }
       const targetPid = preselectedPatientId || state.selectedPatientId || cData.patients[0].id;
+      const defaultDueDate = addMonthsISO(todayISO(), 1);
       openModal(`
         <form onsubmit="saveInstallmentPlan(event)" class="p-6 space-y-3.5">
           <div class="flex justify-between items-center border-b pb-3">
@@ -3507,11 +4611,25 @@
           <div class="grid grid-cols-2 gap-3">
             <div>
               <label class="block text-xs font-bold text-slate-600 mb-1">المبلغ الكلي المتفق عليه (د.ع)</label>
-              <input id="inst-total" type="text" inputmode="numeric" required placeholder="مثال: 1500000" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num font-bold" />
+              <input id="inst-total" type="text" inputmode="numeric" required oninput="recalcInstallmentMonthlyAmount()" placeholder="مثال: 1500000" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num font-bold" />
             </div>
             <div>
               <label class="block text-xs font-bold text-slate-600 mb-1">الدفعة الأولى اليوم (اختياري)</label>
-              <input id="inst-initial-paid" type="text" inputmode="numeric" value="0" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num" />
+              <input id="inst-initial-paid" type="text" inputmode="numeric" value="0" oninput="recalcInstallmentMonthlyAmount()" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num" />
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-indigo-50/60 p-3 rounded-xl border border-indigo-100">
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">مدة القسط (بالأشهر)</label>
+              <input id="inst-months" type="text" inputmode="numeric" required value="6" oninput="recalcInstallmentMonthlyAmount()" placeholder="مثال: 6 أو 12" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-num font-bold" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">مبلغ القسط الشهري (د.ع)</label>
+              <input id="inst-monthly-amount" type="text" inputmode="numeric" required oninput="this.dataset.manualEdit = this.value.trim() ? 'true' : ''" placeholder="تلقائي" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-num font-bold text-indigo-700" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">تاريخ استحقاق القسط القادم</label>
+              <input id="inst-next-due-date" type="date" required value="${defaultDueDate}" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm font-num font-bold" />
             </div>
           </div>
           <div>
@@ -3541,6 +4659,13 @@
         const workType = (document.getElementById('inst-work-type')?.value || '').trim();
         const totalAgreed = sanitizeNumber(document.getElementById('inst-total')?.value);
         const initialPaid = sanitizeNumber(document.getElementById('inst-initial-paid')?.value);
+        const durationMonths = Math.max(1, Math.round(sanitizeNumber(document.getElementById('inst-months')?.value, 6)));
+        const remAfterInitial = Math.max(0, totalAgreed - initialPaid);
+        const rawMonthly = sanitizeNumber(document.getElementById('inst-monthly-amount')?.value, 0);
+        const monthlyAmount = rawMonthly > 0 ? rawMonthly : (remAfterInitial > 0 ? Math.round(remAfterInitial / durationMonths) : 0);
+        const today = todayISO();
+        const rawNextDue = (document.getElementById('inst-next-due-date')?.value || '').trim();
+        const nextDueDate = remAfterInitial <= 0 ? '' : (rawNextDue || addMonthsISO(today, 1));
         const doctorId = document.getElementById('inst-doctor')?.value || cData.doctors[0]?.id || '';
         const note = (document.getElementById('inst-note')?.value || '').trim();
 
@@ -3551,7 +4676,6 @@
 
         const now = Date.now();
         const planId = 'inst-' + now;
-        const today = todayISO();
         const planPayments = [];
         if (initialPaid > 0) {
           planPayments.push({ id: 'instpay-' + now, date: today, amount: initialPaid, doctorId, note: 'دفعة أولى' });
@@ -3564,6 +4688,9 @@
           patientPhone: p.phone || '',
           workType,
           totalAgreed,
+          durationMonths,
+          monthlyAmount,
+          nextDueDate,
           doctorId,
           createdAt: today,
           note,
@@ -3597,6 +4724,8 @@
       if (!pl) return;
       const paidTotal = (pl.payments || []).reduce((s, x) => s + sanitizeNumber(x.amount), 0);
       const rem = Math.max(0, sanitizeNumber(pl.totalAgreed) - paidTotal);
+      const monthlyAmt = sanitizeNumber(pl.monthlyAmount, 0);
+      const suggestedAmt = rem > 0 ? Math.min(rem, monthlyAmt > 0 ? monthlyAmt : rem) : 0;
 
       openModal(`
         <form onsubmit="saveInstallmentPayment(event, '${escapeAttr(planId)}', false)" class="p-6 space-y-3.5">
@@ -3615,7 +4744,7 @@
           <div class="grid grid-cols-2 gap-3">
             <div>
               <label class="block text-xs font-bold text-slate-600 mb-1">مبلغ الدفعة (د.ع)</label>
-              <input id="inst-pay-amount" type="text" inputmode="numeric" required value="${rem > 0 ? Math.min(rem, 100000) : 50000}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 font-bold font-num text-sm" />
+              <input id="inst-pay-amount" type="text" inputmode="numeric" required value="${suggestedAmt > 0 ? suggestedAmt : 50000}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 font-bold font-num text-sm" />
             </div>
             <div>
               <label class="block text-xs font-bold text-slate-600 mb-1">تاريخ الدفعة</label>
@@ -3659,6 +4788,16 @@
         if (!pl.payments) pl.payments = [];
         pl.payments.push({ id: 'instpay-' + now, date: payDate, amount, doctorId, note });
 
+        // Automatically advance next due date by 1 month until remaining balance reaches 0
+        const totalPaid = pl.payments.reduce((s, x) => s + sanitizeNumber(x.amount), 0);
+        const rem = Math.max(0, sanitizeNumber(pl.totalAgreed) - totalPaid);
+        if (rem <= 0) {
+          pl.nextDueDate = '';
+        } else {
+          const baseDue = pl.nextDueDate || payDate || todayISO();
+          pl.nextDueDate = addMonthsISO(baseDue, 1);
+        }
+
         if (p) {
           p.paid = sanitizeNumber(p.paid) + amount;
           if (p.paid > sanitizeNumber(p.totalCost)) p.totalCost = p.paid;
@@ -3668,8 +4807,6 @@
         await syncClinicSubPath(clinic.id, ['installmentPlans', 'patients']);
 
         if (sendToPrint) {
-          const totalPaid = pl.payments.reduce((s, x) => s + sanitizeNumber(x.amount), 0);
-          const rem = Math.max(0, sanitizeNumber(pl.totalAgreed) - totalPaid);
           const docObj = cData.doctors.find(d => d.id === doctorId);
           await enqueuePrintJob(clinic.id, {
             type: 'installment',
@@ -3679,6 +4816,7 @@
             patientPhone: p?.phone || pl.patientPhone || '',
             doctorName: docObj ? docObj.name : clinic.doctor,
             workType: pl.workType,
+            nextDueDate: pl.nextDueDate || '',
             paymentNote: note,
             paidNow: amount,
             totalAgreed: sanitizeNumber(pl.totalAgreed),
@@ -3700,6 +4838,48 @@
       } finally {
         setTimeout(() => { state.submittingAction = false; }, 350);
       }
+    }
+
+    function sendInstallmentWhatsAppReminder(planId) {
+      const clinic = getActiveClinicMeta();
+      if (!clinic) return;
+      const cData = getActiveClinicData();
+      const pl = (cData.installmentPlans || []).find(x => x.id === planId);
+      if (!pl) return;
+      const p = cData.patients.find(x => x.id === pl.patientId);
+      const rawPhone = p?.phone || pl.patientPhone || '';
+      const intlPhone = formatWhatsAppInternational(rawPhone);
+      if (!intlPhone) {
+        showToast('رقم هاتف المراجع غير صالح لإرسال رسالة واتساب', 'error');
+        return;
+      }
+
+      const pays = pl.payments || [];
+      const totalAgreed = sanitizeNumber(pl.totalAgreed);
+      const paidTotal = pays.reduce((s, x) => s + sanitizeNumber(x.amount), 0);
+      const rem = Math.max(0, totalAgreed - paidTotal);
+      const durationMonths = Math.max(1, Math.round(sanitizeNumber(pl.durationMonths, 6)));
+      const monthlyAmount = sanitizeNumber(pl.monthlyAmount, rem > 0 ? Math.round(rem / durationMonths) : 0);
+      const nextDueDate = rem > 0 ? (pl.nextDueDate || addMonthsISO(pl.createdAt || todayISO(), 1)) : '';
+      const waPhone = getClinicWhatsAppPhone(clinic);
+      const docObj = cData.doctors.find(d => d.id === pl.doctorId);
+      const doctorName = docObj ? docObj.name : clinic.doctor;
+      const signature = waPhone ? `\n📞 واتساب العيادة الرسمي للتواصل أو التأكيد: ${waPhone}` : '';
+
+      let msg = '';
+      if (rem === 0) {
+        msg = `🦷 *${clinic.name}*\nمرحباً *${pl.patientName}*،\nنود إعلامكم بأنه تم تسديد كامل أقساط (${pl.workType}) لدى ${doctorName} بنجاح.\nشكراً لثقتكم بنا 🌸${signature}`;
+      } else {
+        const dLeft = nextDueDate ? daysRemaining(nextDueDate) : null;
+        const timingNote =
+          dLeft < 0 ? ` (متأخر بـ ${Math.abs(dLeft)} يوم)` :
+          dLeft === 0 ? ' (اليوم)' :
+          dLeft === 1 ? ' (غداً)' :
+          dLeft === 2 ? ' (بعد يومين)' : '';
+        msg = `🦷 *تذكير بموعد استحقاق القسط الشهري — ${clinic.name}*\nمرحباً *${pl.patientName}*،\nنذكّركم بقرب موعد استحقاق قسطكم الشهري الخاص بـ (*${pl.workType}*) لدى ${doctorName}:\n📅 تاريخ الاستحقاق: *${nextDueDate}*${timingNote}\n💵 مبلغ القسط الشهري: *${formatIQDPlain(monthlyAmount)}*\n💰 المتبقي الإجمالي: *${formatIQDPlain(rem)}*\nنرجو المراجعة في الموعد المحدد، مع تمنياتنا لكم بدوام الصحة والابتسامة 🌸${signature}`;
+      }
+
+      window.open(`https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`, '_blank', 'noopener,noreferrer');
     }
 
     async function sendInstallmentToPrintQueue(planId) {
@@ -3726,6 +4906,7 @@
           patientPhone: p?.phone || pl.patientPhone || '',
           doctorName: docObj ? docObj.name : clinic.doctor,
           workType: pl.workType,
+          nextDueDate: pl.nextDueDate || '',
           paymentNote: lastPay?.note || pl.note || '',
           paidNow: lastPay ? sanitizeNumber(lastPay.amount) : 0,
           totalAgreed: sanitizeNumber(pl.totalAgreed),
@@ -3758,6 +4939,21 @@
       }
     }
 
+    function recalcFillingSessionAmount(force = false) {
+      const totalEl = document.getElementById('fill-total');
+      const countEl = document.getElementById('fill-total-sessions');
+      const amtEl = document.getElementById('fill-session-amount');
+      if (!totalEl || !countEl || !amtEl) return;
+      if (!force && amtEl.dataset.manualEdit === 'true') return;
+      const total = sanitizeNumber(totalEl.value);
+      const count = Math.max(1, Math.round(sanitizeNumber(countEl.value, 1)));
+      if (total > 0 && count > 0) {
+        amtEl.value = Math.round(total / count);
+      } else {
+        amtEl.value = '';
+      }
+    }
+
     function openAddFillingCaseModal(preselectedPatientId = '') {
       const cData = getActiveClinicData();
       if (cData.patients.length === 0) {
@@ -3784,11 +4980,25 @@
           <div class="grid grid-cols-2 gap-3">
             <div>
               <label class="block text-xs font-bold text-slate-600 mb-1">الكلفة الكلية للحشوة (د.ع)</label>
-              <input id="fill-total" type="text" inputmode="numeric" required placeholder="مثال: 120000" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num font-bold" />
+              <input id="fill-total" type="text" inputmode="numeric" required oninput="recalcFillingSessionAmount()" placeholder="مثال: 120000" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num font-bold" />
             </div>
             <div>
               <label class="block text-xs font-bold text-slate-600 mb-1">دفعة الجلسة الأولى (اختياري)</label>
               <input id="fill-initial-paid" type="text" inputmode="numeric" value="0" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-num" />
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-sky-50/60 p-3 rounded-xl border border-sky-100">
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">عدد الجلسات الكلي</label>
+              <input id="fill-total-sessions" type="text" inputmode="numeric" required value="3" oninput="recalcFillingSessionAmount()" placeholder="مثال: 3" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-num font-bold" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">مبلغ كل جلسة (د.ع)</label>
+              <input id="fill-session-amount" type="text" inputmode="numeric" required oninput="this.dataset.manualEdit = this.value.trim() ? 'true' : ''" placeholder="تلقائي" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-num font-bold text-sky-700" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">عدد الأيام ما بين الجلسات</label>
+              <input id="fill-interval-days" type="text" inputmode="numeric" required value="7" placeholder="مثال: 7" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-num font-bold" />
             </div>
           </div>
           <div>
@@ -3818,6 +5028,10 @@
         const toothOrType = (document.getElementById('fill-tooth-type')?.value || '').trim();
         const totalCost = sanitizeNumber(document.getElementById('fill-total')?.value);
         const initialPaid = sanitizeNumber(document.getElementById('fill-initial-paid')?.value);
+        const totalSessions = Math.max(1, Math.round(sanitizeNumber(document.getElementById('fill-total-sessions')?.value, 1)));
+        const rawSessionAmount = sanitizeNumber(document.getElementById('fill-session-amount')?.value, 0);
+        const sessionAmount = rawSessionAmount > 0 ? rawSessionAmount : Math.round(totalCost / totalSessions);
+        const intervalDays = Math.max(1, Math.round(sanitizeNumber(document.getElementById('fill-interval-days')?.value, 7)));
         const doctorId = document.getElementById('fill-doctor')?.value || cData.doctors[0]?.id || '';
         const initialNote = (document.getElementById('fill-initial-note')?.value || '').trim();
 
@@ -3847,10 +5061,15 @@
           patientPhone: p.phone || '',
           toothOrType,
           totalCost,
+          totalSessions,
+          sessionAmount,
+          intervalDays,
+          nextSessionDate: '',
           doctorId,
           createdAt: today,
           sessions
         };
+        fillingCase.nextSessionDate = computeNextFillingSessionDate(fillingCase);
 
         if (!cData.fillingCases) cData.fillingCases = [];
         cData.fillingCases.unshift(fillingCase);
@@ -3877,15 +5096,19 @@
       const cData = getActiveClinicData();
       const fc = (cData.fillingCases || []).find(x => x.id === fillingId);
       if (!fc) return;
-      const paidTotal = (fc.sessions || []).reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
+      const sessions = fc.sessions || [];
+      const paidTotal = sessions.reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
       const rem = Math.max(0, sanitizeNumber(fc.totalCost) - paidTotal);
+      const totalSessions = Math.max(1, Math.round(sanitizeNumber(fc.totalSessions, Math.max(1, sessions.length || 1))));
+      const defaultSessAmt = sanitizeNumber(fc.sessionAmount, Math.round(sanitizeNumber(fc.totalCost) / totalSessions));
+      const suggestedAmt = rem > 0 ? Math.min(rem, defaultSessAmt > 0 ? defaultSessAmt : rem) : 0;
 
       openModal(`
         <form onsubmit="saveFillingSession(event, '${escapeAttr(fillingId)}', false)" class="p-6 space-y-3.5">
           <div class="flex justify-between items-center border-b pb-3">
             <div>
               <h3 class="font-bold text-slate-900 text-sm sm:text-base">إضافة جلسة ودفعة حشوة</h3>
-              <p class="text-xs text-slate-500">${escapeHTML(fc.patientName)} — ${escapeHTML(fc.toothOrType)}</p>
+              <p class="text-xs text-slate-500">${escapeHTML(fc.patientName)} — ${escapeHTML(fc.toothOrType)} (جلسة ${sessions.length + 1} من ${totalSessions})</p>
             </div>
             <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700">✕</button>
           </div>
@@ -3897,7 +5120,7 @@
           <div class="grid grid-cols-2 gap-3">
             <div>
               <label class="block text-xs font-bold text-slate-600 mb-1">المبلغ المدفوع بالجلسة (د.ع)</label>
-              <input id="fill-sess-amount" type="text" inputmode="numeric" value="${rem > 0 ? Math.min(rem, 50000) : 0}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 font-bold font-num text-sm" />
+              <input id="fill-sess-amount" type="text" inputmode="numeric" value="${suggestedAmt}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 font-bold font-num text-sm" />
             </div>
             <div>
               <label class="block text-xs font-bold text-slate-600 mb-1">تاريخ الجلسة</label>
@@ -3950,6 +5173,9 @@
           doctorId
         });
 
+        // Automatically recalculate next session date until all sessions are completed
+        fc.nextSessionDate = computeNextFillingSessionDate(fc);
+
         if (p && amountPaid > 0) {
           p.paid = sanitizeNumber(p.paid) + amountPaid;
           if (p.paid > sanitizeNumber(p.totalCost)) p.totalCost = p.paid;
@@ -3971,6 +5197,7 @@
             doctorName: docObj ? docObj.name : clinic.doctor,
             toothOrType: fc.toothOrType,
             sessionDate: sessDate,
+            nextSessionDate: fc.nextSessionDate || '',
             sessionNote: note || 'جلسة حشوة',
             paidNow: amountPaid,
             totalCost: sanitizeNumber(fc.totalCost),
@@ -3992,6 +5219,45 @@
       } finally {
         setTimeout(() => { state.submittingAction = false; }, 350);
       }
+    }
+
+    function sendFillingNextSessionWhatsApp(fillingId) {
+      const clinic = getActiveClinicMeta();
+      if (!clinic) return;
+      const cData = getActiveClinicData();
+      const fc = (cData.fillingCases || []).find(x => x.id === fillingId);
+      if (!fc) return;
+      const p = cData.patients.find(x => x.id === fc.patientId);
+      const rawPhone = p?.phone || fc.patientPhone || '';
+      const intlPhone = formatWhatsAppInternational(rawPhone);
+      if (!intlPhone) {
+        showToast('رقم هاتف المراجع غير صالح لإرسال رسالة واتساب', 'error');
+        return;
+      }
+
+      const sessions = fc.sessions || [];
+      const totalSessions = Math.max(1, Math.round(sanitizeNumber(fc.totalSessions, Math.max(1, sessions.length || 1))));
+      const remainingSessions = Math.max(0, totalSessions - sessions.length);
+      const totalCost = sanitizeNumber(fc.totalCost);
+      const paidTotal = sessions.reduce((s, x) => s + sanitizeNumber(x.amountPaid), 0);
+      const rem = Math.max(0, totalCost - paidTotal);
+      const sessionAmount = sanitizeNumber(fc.sessionAmount, Math.round(totalCost / totalSessions));
+      const nextDate = remainingSessions > 0 ? (fc.nextSessionDate || computeNextFillingSessionDate(fc)) : '';
+      const waPhone = getClinicWhatsAppPhone(clinic);
+      const docObj = cData.doctors.find(d => d.id === fc.doctorId);
+      const doctorName = docObj ? docObj.name : clinic.doctor;
+      const signature = waPhone ? `\n📞 واتساب العيادة الرسمي للتأكيد أو الاستفسار: ${waPhone}` : '';
+
+      let msg = '';
+      if (remainingSessions === 0) {
+        msg = `🦷 *${clinic.name}*\nمرحباً *${fc.patientName}*،\nنود إعلامكم باكتمال جميع جلسات علاج (${fc.toothOrType}) مع ${doctorName}.\n${rem > 0 ? `المتبقي المالي: *${formatIQDPlain(rem)}*\n` : ''}نتمنى لكم دوام الصحة والابتسامة الدائمة 🌸${signature}`;
+      } else {
+        const dLeft = nextDate ? daysRemaining(nextDate) : null;
+        const timingNote = dLeft === 0 ? ' (اليوم)' : dLeft === 1 ? ' (غداً)' : '';
+        msg = `🦷 *تذكير بموعد جلسة حشوة — ${clinic.name}*\nمرحباً *${fc.patientName}*،\nنذكّركم بموعد جلستكم القادمة لعلاج (*${fc.toothOrType}*) مع ${doctorName}:\n📅 تاريخ الجلسة القادمة: *${nextDate}*${timingNote}\n💵 مبلغ الجلسة: *${formatIQDPlain(sessionAmount)}*\n📌 الجلسات المتبقية: *${remainingSessions}* من أصل *${totalSessions}*${rem > 0 ? `\n💰 المتبقي الإجمالي: *${formatIQDPlain(rem)}*` : ''}\nنرجو تأكيد الحضور مسبقاً، ونتمنى لكم الشفاء العاجل 🌸${signature}`;
+      }
+
+      window.open(`https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`, '_blank', 'noopener,noreferrer');
     }
 
     async function sendFillingToPrintQueue(fillingId) {
@@ -4019,6 +5285,7 @@
           doctorName: docObj ? docObj.name : clinic.doctor,
           toothOrType: fc.toothOrType,
           sessionDate: lastSess?.date || todayISO(),
+          nextSessionDate: fc.nextSessionDate || '',
           sessionNote: lastSess?.note || '',
           paidNow: lastSess ? sanitizeNumber(lastSess.amountPaid) : 0,
           totalCost: sanitizeNumber(fc.totalCost),
@@ -4738,21 +6005,30 @@
                   <tr><th class="p-4">العيادة</th><th class="p-4">الحالة</th><th class="p-4">الانتهاء</th><th class="p-4">التحكم</th></tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                  ${visibleClinics.length === 0 ? `<tr><td colspan="4" class="p-8 text-center text-slate-400 text-xs">لا توجد عيادات مطابقة.</td></tr>` : visibleClinics.map(c => `
+                  ${visibleClinics.length === 0 ? `<tr><td colspan="4" class="p-8 text-center text-slate-400 text-xs">لا توجد عيادات مطابقة.</td></tr>` : visibleClinics.map(c => {
+                    const subAl = c.subscriptionAlert;
+                    const alertChip = subAl
+                      ? (subAl.status === 'unread'
+                          ? `<div class="mt-1"><span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-orange-100 text-orange-800 border border-orange-200">🔔 تنبيه اشتراك مرسل (بانتظار القراءة)</span></div>`
+                          : `<div class="mt-1"><span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">✓ تم الاطلاع على تنبيه الاشتراك</span></div>`)
+                      : '';
+                    return `
                     <tr>
-                      <td class="p-4"><div class="font-bold">${escapeHTML(c.name)}</div><div class="text-xs text-slate-500">${escapeHTML(c.doctor)} • <span class="font-en">${escapeHTML(c.email)}</span></div></td>
+                      <td class="p-4"><div class="font-bold">${escapeHTML(c.name)}</div><div class="text-xs text-slate-500">${escapeHTML(c.doctor)} • <span class="font-en">${escapeHTML(c.email)}</span></div>${alertChip}</td>
                       <td class="p-4">${badge[c.status] || badge.trial}</td>
                       <td class="p-4 text-xs font-num">${escapeHTML(c.expiryDate)}</td>
                       <td class="p-4">
                         <div class="flex flex-wrap gap-1.5">
-                          <button onclick="adminSetClinic('${escapeAttr(c.id)}','active',30)" class="px-2.5 py-1 bg-emerald-600 text-white text-[11px] font-bold rounded-lg">تفعيل 30 يوم</button>
-                          <button onclick="adminSetClinic('${escapeAttr(c.id)}','trial',14)" class="px-2.5 py-1 bg-amber-100 text-amber-800 text-[11px] font-bold rounded-lg">+14 يوم</button>
-                          <button onclick="adminToggleSuspend('${escapeAttr(c.id)}')" class="px-2.5 py-1 bg-slate-100 text-slate-700 text-[11px] font-bold rounded-lg">${c.status === 'suspended' ? 'تفعيل' : 'إيقاف'}</button>
-                          <button onclick="adminDeleteClinic('${escapeAttr(c.id)}')" class="px-2.5 py-1 bg-rose-50 text-rose-600 text-[11px] font-bold rounded-lg">حذف</button>
+                          <button onclick="adminSetClinic('${escapeAttr(c.id)}','active',30)" class="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold rounded-lg transition">تفعيل 30 يوم</button>
+                          <button onclick="adminSetClinic('${escapeAttr(c.id)}','trial',14)" class="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 text-amber-800 text-[11px] font-bold rounded-lg transition">+14 يوم</button>
+                          <button onclick="openAdminSubscriptionAlertModal('${escapeAttr(c.id)}')" class="px-2.5 py-1 bg-orange-500 hover:bg-orange-600 text-white text-[11px] font-bold rounded-lg shadow-sm transition">🔔 تنبيه اشتراك</button>
+                          <button onclick="adminToggleSuspend('${escapeAttr(c.id)}')" class="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold rounded-lg transition">${c.status === 'suspended' ? 'تفعيل' : 'إيقاف'}</button>
+                          <button onclick="adminDeleteClinic('${escapeAttr(c.id)}')" class="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-bold rounded-lg transition">حذف</button>
                         </div>
                       </td>
                     </tr>
-                  `).join('')}
+                  `;
+                  }).join('')}
                 </tbody>
               </table>
             </div>
@@ -4762,6 +6038,144 @@
           </main>
         </div>
       `;
+    }
+
+    function openAdminSubscriptionAlertModal(clinicId) {
+      if (!assertSuperAdmin()) return;
+      const c = state.clinicsMap[clinicId];
+      if (!c) {
+        showToast('لم يتم العثور على بيانات العيادة', 'error');
+        return;
+      }
+      const defaultMsg = `تنبيه هام: يرجى تجديد الاشتراك الشهري لمنصة مينا OS (100,000 د.ع) لتجنب توقف الخدمة.`;
+      const clinicPhone = c.phone || c.whatsappPhone || '';
+
+      openModal(`
+        <div class="p-6 space-y-4">
+          <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+            <div class="flex items-center gap-2.5">
+              <div class="w-10 h-10 rounded-xl bg-orange-100 text-orange-600 flex items-center justify-center text-base shrink-0">
+                <i class="fa-solid fa-bell"></i>
+              </div>
+              <div>
+                <h3 class="font-bold text-slate-900 text-sm sm:text-base">🔔 تنبيه الطبيب بالاشتراك الشهري</h3>
+                <p class="text-[11px] text-slate-500">يصل التنبيه لواجهة الطبيب فقط ولا يظهر للسكرتير</p>
+              </div>
+            </div>
+            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 px-1.5">✕</button>
+          </div>
+
+          <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1.5 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-slate-500">العيادة:</span>
+              <strong class="text-slate-900">${escapeHTML(c.name)}</strong>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-slate-500">الطبيب:</span>
+              <strong class="text-slate-800">${escapeHTML(c.doctor)}</strong>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-slate-500">رقم الهاتف / واتساب:</span>
+              <strong class="font-en text-slate-800" dir="ltr">${escapeHTML(clinicPhone || 'غير مسجل')}</strong>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-slate-500">تاريخ الانتهاء:</span>
+              <strong class="font-num text-orange-700">${escapeHTML(c.expiryDate || '—')}</strong>
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-xs font-bold text-slate-700 mb-1.5">نص التنبيه (قابل للتعديل)</label>
+            <textarea id="admin-sub-alert-msg" rows="4" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:border-orange-500 outline-none text-sm leading-relaxed resize-none">${escapeHTML(defaultMsg)}</textarea>
+          </div>
+
+          <div class="space-y-2.5 pt-1">
+            <button type="button" onclick="sendAdminSubscriptionAlertInApp('${escapeAttr(c.id)}')" class="w-full py-3 px-4 bg-orange-500 hover:bg-orange-600 text-white font-extrabold rounded-xl text-xs sm:text-sm shadow-sm transition flex items-center justify-center gap-2">
+              <i class="fa-solid fa-bell"></i>
+              <span>إرسال إشعار داخل التطبيق للطبيب</span>
+            </button>
+            <button type="button" onclick="sendAdminSubscriptionAlertWhatsApp('${escapeAttr(c.id)}')" class="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs sm:text-sm shadow-sm transition flex items-center justify-center gap-2">
+              <i class="fa-brands fa-whatsapp text-base"></i>
+              <span>إرسال تذكير عبر واتساب</span>
+            </button>
+          </div>
+        </div>
+      `);
+      setTimeout(() => { document.getElementById('admin-sub-alert-msg')?.focus(); }, 60);
+    }
+
+    async function sendAdminSubscriptionAlertInApp(clinicId) {
+      if (!assertSuperAdmin()) return;
+      if (state.submittingAction) return;
+      state.submittingAction = true;
+      try {
+        const c = state.clinicsMap[clinicId];
+        if (!c) {
+          showToast('لم يتم العثور على العيادة', 'error');
+          return;
+        }
+        const msg = (document.getElementById('admin-sub-alert-msg')?.value || '').trim();
+        if (!msg) {
+          showToast('يرجى كتابة نص التنبيه قبل الإرسال', 'warning');
+          return;
+        }
+
+        const alertObj = {
+          id: 'subalert_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+          message: msg,
+          sentAt: Date.now(),
+          sentBy: 'الإدارة العليا',
+          status: 'unread',
+          readAt: null
+        };
+
+        c.subscriptionAlert = alertObj;
+        if (rtdb) {
+          try {
+            await rtdb.ref(`${DB_ROOT}/clinics/${clinicId}/subscriptionAlert`).set(alertObj);
+          } catch (err) {
+            console.error('RTDB subscriptionAlert push error:', err);
+            showToast('تعذر مزامنة التنبيه مع Firebase، تحقق من الاتصال', 'warning');
+          }
+        }
+
+        closeModal();
+        showToast(`تم إرسال إشعار الاشتراك لحظياً لطبيب عيادة (${c.name}) 🔔`, 'success');
+        render();
+      } catch (err) {
+        console.error('sendAdminSubscriptionAlertInApp error:', err);
+        showToast('تعذر إرسال التنبيه', 'error');
+      } finally {
+        state.submittingAction = false;
+      }
+    }
+
+    function sendAdminSubscriptionAlertWhatsApp(clinicId) {
+      if (!assertSuperAdmin()) return;
+      try {
+        const c = state.clinicsMap[clinicId];
+        if (!c) {
+          showToast('لم يتم العثور على العيادة', 'error');
+          return;
+        }
+        const rawPhone = String(c.phone || c.whatsappPhone || '').trim();
+        const intlPhone = formatWhatsAppInternational(rawPhone);
+        if (!intlPhone) {
+          showToast('رقم هاتف الطبيب/العيادة غير مسجل أو غير صالح لواتساب', 'warning');
+          return;
+        }
+        const msg = (document.getElementById('admin-sub-alert-msg')?.value || '').trim();
+        if (!msg) {
+          showToast('يرجى كتابة نص التذكير أولاً', 'warning');
+          return;
+        }
+        const fullMsg = `مرحباً د. ${c.doctor || ''} (${c.name || ''})،\n\n${msg}\n\nللتجديد والتواصل مع الدعم الرسمي: 07738487266\n— إدارة منصة مِينا OS`;
+        openExternalLinkSafely(`https://wa.me/${intlPhone}?text=${encodeURIComponent(fullMsg)}`);
+        showToast(`تم فتح واتساب لإرسال التذكير إلى ${c.doctor || c.name}`, 'success');
+      } catch (err) {
+        console.error('sendAdminSubscriptionAlertWhatsApp error:', err);
+        showToast('تعذر فتح واتساب', 'error');
+      }
     }
 
     async function adminSetClinic(id, status, days) {
